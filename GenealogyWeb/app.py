@@ -321,4 +321,82 @@ def render_project_tab(tab_key, uploaded_file):
                            mime="text/plain",
                            key=f"dl_ai_txt_{tab_key}")
         docx_buf = make_docx_from_text(ai_text)
-        st.download_button
+        st.download_button("📥 Скачать .docx (ChatGPT/Word)",
+                           data=docx_buf,
+                           file_name="genealogy_for_ai.docx",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           key=f"dl_ai_docx_{tab_key}")
+
+    # 5. Экспорт по веткам — НОВОЕ
+    st.markdown("---")
+    st.markdown("### 🌿 Экспорт по веткам (файлы по фамилиям/линиям)")
+    st.caption("Приложение делит базу на ветки по фамилии и родственной связности. "
+               "Имена файлов = названия веток. Удобно загружать в нейросеть по одной ветке.")
+
+    if st.button("Разбить на ветки", key=f"btn_branches_{tab_key}"):
+        with st.spinner("Разбиваю на ветки..."):
+            branches = split_into_branches(graph, min_branch_size=5, max_branches=30)
+            st.session_state[f"branches_{tab_key}"] = branches
+            st.success(f"Получено веток: {len(branches)}")
+
+    branches = st.session_state.get(f"branches_{tab_key}")
+    if branches:
+        # таблица веток
+        st.markdown("**Список веток:**")
+        for bname, comp in sorted(branches.items(), key=lambda x: -len(x[1])):
+            st.write(f"- **{bname}** — {len(comp)} чел.")
+
+        # 5.1 Скачать ZIP со всеми ветками (.txt)
+        if st.button("📦 Собрать ZIP (все ветки .txt)", key=f"btn_zip_{tab_key}"):
+            zip_buf = BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for bname, comp in branches.items():
+                    text = build_branch_context(
+                        graph, comp, bname,
+                        source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM")
+                    )
+                    zf.writestr(f"{safe_filename(bname)}.txt", text.encode("utf-8"))
+            zip_buf.seek(0)
+            st.download_button(
+                "📥 Скачать ZIP (все ветки)",
+                data=zip_buf,
+                file_name="genealogy_branches_txt.zip",
+                mime="application/zip",
+                key=f"dl_zip_{tab_key}"
+            )
+
+        # 5.2 Скачать отдельную ветку
+        st.markdown("**Скачать одну ветку:**")
+        sel_branch = st.selectbox("Выберите ветку:", list(branches.keys()), key=f"sel_branch_{tab_key}")
+        if st.button("Собрать файл ветки", key=f"btn_branch_one_{tab_key}"):
+            text = build_branch_context(
+                graph, branches[sel_branch], sel_branch,
+                source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM")
+            )
+            st.download_button(
+                "📥 Скачать .txt этой ветки",
+                data=text.encode("utf-8"),
+                file_name=f"branch_{safe_filename(sel_branch)}.txt",
+                mime="text/plain",
+                key=f"dl_branch_txt_{tab_key}"
+            )
+            docx_buf = make_docx_from_text(text, title=f"Ветка: {sel_branch}")
+            st.download_button(
+                "📥 Скачать .docx этой ветки",
+                data=docx_buf,
+                file_name=f"branch_{safe_filename(sel_branch)}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key=f"dl_branch_docx_{tab_key}"
+            )
+            st.text_area("Предпросмотр (первые 4000 символов):",
+                         value=text[:4000], height=300, key=f"preview_branch_{tab_key}")
+
+
+# --- ВКЛАДКИ ---
+tab1, tab2 = st.tabs(["Проект 1", "Проект 2"])
+with tab1:
+    uploaded_1 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_1")
+    render_project_tab("1", uploaded_1)
+with tab2:
+    uploaded_2 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_2")
+    render_project_tab("2", uploaded_2)
