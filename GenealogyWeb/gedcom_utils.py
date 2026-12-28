@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Чистит имена, переводит даты (включая ABT/BEF/AFT и MON YYYY),
-находит дубликаты имён и аномалии дат.
 """
 import re
 
@@ -10,6 +8,11 @@ MONTHS = {
     "JAN": "января", "FEB": "февраля", "MAR": "марта", "APR": "апреля",
     "MAY": "мая", "JUN": "июня", "JUL": "июля", "AUG": "августа",
     "SEP": "сентября", "OCT": "октября", "NOV": "ноября", "DEC": "декабря",
+}
+MONTHS_NOM = {
+    "JAN": "январь", "FEB": "февраль", "MAR": "март", "APR": "апрель",
+    "MAY": "май", "JUN": "июнь", "JUL": "июль", "AUG": "август",
+    "SEP": "сентябрь", "OCT": "октябрь", "NOV": "ноябрь", "DEC": "декабрь",
 }
 PREFIXES = {"ABT": "около", "BEF": "до", "AFT": "после", "EST": "примерно", "CAL": "примерно"}
 
@@ -39,9 +42,9 @@ def format_date(d):
     # DD MON YYYY
     if len(parts) == 3 and parts[1].upper() in MONTHS:
         return f"{prefix}{int(parts[0])} {MONTHS[parts[1].upper()]} {parts[2]} г."
-    # MON YYYY
-    if len(parts) == 2 and parts[0].upper() in MONTHS:
-        return f"{prefix}{MONTHS[parts[0].upper()]} {parts[1]} г."
+    # MON YYYY -> именительный падеж
+    if len(parts) == 2 and parts[0].upper() in MONTHS_NOM:
+        return f"{prefix}{MONTHS_NOM[parts[0].upper()]} {parts[1]} г."
     # YYYY
     if len(parts) == 1 and parts[0].isdigit():
         return f"{prefix}{parts[0]} г."
@@ -60,7 +63,9 @@ def split_name(raw):
     s = re.sub(r"\(+", "(", s)
     s = re.sub(r"\)+", ")", s)
     s = s.replace("/", "").strip()
-    if re.fullmatch(r"[\.\?\s]+", s) or s in ("", "?"):
+    # убираем ведущие ? / . / пробелы
+    s = re.sub(r"^[\?\.\s]+", "", s).strip()
+    if not s or re.fullmatch(r"[\.\?\s]+", s):
         return "неизвестно"
     return s
 
@@ -111,7 +116,6 @@ def parse_gedcom(path):
 
 
 def build_graph(people, families):
-    """Возвращает (people_list, graph), как ожидает app.py."""
     def name_of(pid):
         rec = people.get(pid)
         if not rec or not rec["names"]:
@@ -163,7 +167,6 @@ def build_graph(people, families):
 
 
 def validate_graph(graph):
-    """Ищет аномалии: ребёнок родился раньше родителя / разница < 12 лет."""
     warnings = []
 
     def year(s):
@@ -181,3 +184,169 @@ def validate_graph(graph):
             if cy and (cy < py or cy - py < 12):
                 warnings.append(f"⚠️ {name} ({py}) и ребёнок {child} ({cy}): разница {cy - py} лет")
     return warnings
+
+
+def get_surname(name):
+    """Фамилия — последний токен имени (в GEDCOM обычно ФИО или ИОФ)."""
+    parts = name.replace("(ID", " (ID").split()
+    parts = [p for p in parts if not p.startswith("@") and p not in ("(ID", "ID")]
+    if not parts:
+        return "Без фамилии"
+    surname = parts[-1].strip("(),.")
+    return surname or "Без фамилии"
+
+
+def collect_lineage(graph, root_name):
+    """
+    Возвращает множество имён, связанных с root_name по крови/браку
+    (BFS по родителям, детям, супругам).
+    """
+    if root_name not in graph:
+        return {root_name}
+    visited = {root_name}
+    queue = [root_name]
+    while queue:
+        node = queue.pop(0)
+        d = graph.get(node, {})
+        for key in ("parents", "children", "spouses"):
+            val = d.get(key, "неизвестно")
+            if not val or val == "неизвестно":
+                continue
+            for conn in [x.strip() for x in val.split(",")]:
+                if conn in graph and conn not in visited:
+                    visited.add(conn)
+                    queue.append(conn)
+    return visited
+
+
+def split_into_branches(graph, min_branch_size=5, max_branches=30):
+    """
+    Делит граф на ветки: группирует по фамилии + связности.
+    Возвращает dict: branch_name -> set(имён).
+    """
+    # 1. Группируем по фамилии
+    by_surname = {}
+    for name in graph:
+        sn = get_surname(name)
+        by_surname.setdefault(sn, set()).add(name)
+
+    branches = {}
+
+    # 2. Для каждой фамилии — разбиваем на связные компоненты
+    for sn, names in by_surname.items():
+        unvisited = set(names)
+        comp_idx = 1
+        while unvisited:
+            start = next(iter(unvisited))
+            comp = collect_lineage(graph, start) & names
+            if not comp:
+                comp = {start}
+            unvisited -= comp
+            if len(comp) >= min_branch_size:
+                # имя ветки: фамилия + диапазон лет
+                years = []
+                for n in comp:
+                    m = re.search(r"\d{4}", graph[n].get("birth_date", ""))
+                    if m:
+                        years.append(int(m.group(0)))
+                if years:
+                    bname = f"{sn} ({min(years)}–{max(years)})"
+                else:
+                    bname = f"{sn} (ветка {comp_idx})"
+                # если несколько компонент с одинаковым именем — добавим номер
+                if bname in branches:
+                    bname = f"{bname} #{comp_idx}"
+                branches[bname] = comp
+                comp_idx += 1
+            else:
+                # мелкие компоненты объединяем в "Прочие"
+                branches.setdefault("Прочие", set()).update(comp)
+
+    # 3. Ограничиваем количество веток: если слишком много — объединяем мелкие в "Прочие"
+    if len(branches) > max_branches:
+        sorted_b = sorted(branches.items(), key=lambda x: -len(x[1]))
+        main = dict(sorted_b[:max_branches - 1])
+        rest = set()
+        for _, comp in sorted_b[max_branches - 1:]:
+            rest |= comp
+        if rest:
+            main["Прочие"] = main.get("Прочие", set()) | rest
+        branches = main
+
+    return branches
+
+
+def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"):
+    """
+    Собирает текст для одной ветки.
+    """
+    places = set()
+    years = []
+    for name in branch_names:
+        d = graph[name]
+        for key in ("birth_place", "death_place"):
+            if d.get(key) and d[key] != "неизвестно":
+                places.add(d[key])
+        for key in ("birth_date", "death_date"):
+            m = re.search(r"\d{4}", d.get(key, "") or "")
+            if m:
+                years.append(int(m.group(0)))
+    year_min = min(years) if years else "?"
+    year_max = max(years) if years else "?"
+
+    lines = []
+    lines.append("# ГЕНЕАЛОГИЧЕСКАЯ ВЕТКА: " + branch_title)
+    lines.append(f"Источник: {source_name}")
+    lines.append(f"Персон в ветке: {len(branch_names)}")
+    lines.append(f"Диапазон лет: {year_min}–{year_max}")
+    lines.append("")
+    lines.append("## ИНСТРУКЦИЯ ДЛЯ НЕЙРОСЕТИ")
+    lines.append(
+        "Ты — генеалогический ассистент. Используй ТОЛЬКО данные ниже. "
+        "Если информации нет — скажи «в данных нет этой информации». "
+        "Не выдумывай факты, даты и родственников. "
+        "При ответе указывай: имя, годы жизни, место, и как человек связан с другими "
+        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения."
+    )
+    lines.append("")
+    lines.append("## ГЕОГРАФИЯ (места в этой ветке)")
+    for p in sorted(places):
+        lines.append(f"- {p}")
+    lines.append("")
+    lines.append("## КАРТОЧКИ ПЕРСОН")
+    lines.append("")
+
+    for name in sorted(branch_names):
+        d = graph[name]
+        lines.append(f"### {name}")
+        lines.append(f"- Рождение: {d.get('birth_date', 'неизвестно')}")
+        lines.append(f"- Место рождения: {d.get('birth_place', 'неизвестно')}")
+        lines.append(f"- Смерть: {d.get('death_date', 'неизвестно')}")
+        lines.append(f"- Место смерти: {d.get('death_place', 'неизвестно')}")
+        lines.append(f"- Родители: {d.get('parents', 'неизвестно')}")
+        lines.append(f"- Супруг(а): {d.get('spouses', 'неизвестно')}")
+        lines.append(f"- Дети: {d.get('children', 'неизвестно')}")
+
+        # аномалия: год рождения позже детей
+        py = re.search(r"\d{4}", d.get("birth_date", "") or "")
+        cyears = []
+        if d.get("children") and d["children"] != "неизвестно":
+            for c in d["children"].split(","):
+                c = c.strip()
+                if c in graph:
+                    m = re.search(r"\d{4}", graph[c].get("birth_date", "") or "")
+                    if m:
+                        cyears.append(int(m.group(0)))
+        if py and cyears and min(cyears) < int(py.group(0)):
+            lines.append("- ⚠️ АНОМАЛИЯ: год рождения позже рождения детей — проверьте дату")
+        lines.append("")
+
+    lines.append("## СВЯЗИ (граф родства внутри ветки)")
+    for name in sorted(branch_names):
+        d = graph[name]
+        lines.append(
+            f"- {name} -> родители: {d.get('parents','—')}; "
+            f"супруги: {d.get('spouses','—')}; дети: {d.get('children','—')}"
+        )
+    lines.append("")
+    return "\r\n".join(lines)
