@@ -183,12 +183,24 @@ def validate_graph(graph):
 
 
 def get_surname(name):
+    """
+    Основная фамилия персоны.
+    Приоритет: фамилия в скобках (девичья/родовая), иначе последний токен имени.
+    'Чистякова (Логачева)' -> 'Логачева'
+    'Агафия Ивановна Толокнова' -> 'Толокнова'
+    """
+    m = re.search(r"\(([^()]+)\)", name)
+    if m:
+        inner = m.group(1).strip()
+        if not inner.startswith("ID ") and not inner.startswith("@"):
+            words = [w for w in inner.split() if w.strip("(),.")]
+            if words:
+                return words[-1].strip("(),.")
     parts = name.replace("(ID", " (ID").split()
     parts = [p for p in parts if not p.startswith("@") and p not in ("(ID", "ID")]
     if not parts:
         return "Без фамилии"
-    surname = parts[-1].strip("(),.")
-    return surname or "Без фамилии"
+    return parts[-1].strip("(),.") or "Без фамилии"
 
 
 def collect_lineage(graph, root_name):
@@ -210,50 +222,14 @@ def collect_lineage(graph, root_name):
     return visited
 
 
-def split_into_branches(graph, min_branch_size=5, max_branches=30):
-    by_surname = {}
+def split_into_branches(graph, min_branch_size=1, max_branches=9999):
+    """
+    Одна ветка = одна фамилия. Без дробления и без «Прочих».
+    """
+    branches = {}
     for name in graph:
         sn = get_surname(name)
-        by_surname.setdefault(sn, set()).add(name)
-
-    branches = {}
-
-    for sn, names in by_surname.items():
-        unvisited = set(names)
-        comp_idx = 1
-        while unvisited:
-            start = next(iter(unvisited))
-            comp = collect_lineage(graph, start) & names
-            if not comp:
-                comp = {start}
-            unvisited -= comp
-            if len(comp) >= min_branch_size:
-                years = []
-                for n in comp:
-                    m = re.search(r"\d{4}", graph[n].get("birth_date", ""))
-                    if m:
-                        years.append(int(m.group(0)))
-                if years:
-                    bname = f"{sn} ({min(years)}–{max(years)})"
-                else:
-                    bname = f"{sn} (ветка {comp_idx})"
-                if bname in branches:
-                    bname = f"{bname} #{comp_idx}"
-                branches[bname] = comp
-                comp_idx += 1
-            else:
-                branches.setdefault("Прочие", set()).update(comp)
-
-    if len(branches) > max_branches:
-        sorted_b = sorted(branches.items(), key=lambda x: -len(x[1]))
-        main = dict(sorted_b[:max_branches - 1])
-        rest = set()
-        for _, comp in sorted_b[max_branches - 1:]:
-            rest |= comp
-        if rest:
-            main["Прочие"] = main.get("Прочие", set()) | rest
-        branches = main
-
+        branches.setdefault(sn, set()).add(name)
     return branches
 
 
