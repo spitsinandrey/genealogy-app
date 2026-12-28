@@ -10,8 +10,12 @@ from gedcom.element.individual import IndividualElement
 from gedcom.element.family import FamilyElement
 import base64
 import tempfile
+import zipfile
 
-from gedcom_utils import build_graph, validate_graph
+from gedcom_utils import (
+    build_graph, validate_graph, split_into_branches,
+    build_branch_context, collect_lineage
+)
 
 # --- ДИЗАЙН ---
 st.set_page_config(page_title="Генеалогический помощник", page_icon="🌳", layout="wide")
@@ -27,7 +31,7 @@ st.markdown("""
 st.title("🌳 Генеалогический ассистент")
 
 
-# --- ПАРСИНГ ЧЕРЕЗ ОБЩИЙ МОДУЛЬ ---
+# --- ПАРСИНГ ---
 def parse_gedcom(uploaded_file):
     with tempfile.NamedTemporaryFile(delete=False, suffix=".ged") as tmp:
         tmp.write(uploaded_file.getbuffer())
@@ -78,7 +82,7 @@ def parse_gedcom(uploaded_file):
             pass
 
 
-# --- ГЕНЕРАТОР ССЫЛОК ---
+# --- ССЫЛКИ ---
 def generate_archive_links(person_name, data):
     clean_name = re.sub(r'\(.*?\)', '', person_name).strip()
     parts = clean_name.split()
@@ -162,68 +166,10 @@ def generate_docx_report(report_type, data, path_names=None):
     return buffer
 
 
-# --- ЭКСПОРТ ДЛЯ НЕЙРОСЕТИ (ИСПРАВЛЕННЫЕ ПЕРЕНОСЫ) ---
+# --- ЭКСПОРТ ДЛЯ НЕЙРОСЕТИ (один файл) ---
 def build_ai_context(graph, people_list, source_name="GEDCOM"):
-    places = set()
-    years = []
-    for name, d in graph.items():
-        for key in ("birth_place", "death_place"):
-            if d.get(key) and d[key] != "неизвестно":
-                places.add(d[key])
-        for key in ("birth_date", "death_date"):
-            m = re.search(r'\d{4}', d.get(key, "") or "")
-            if m:
-                years.append(int(m.group(0)))
-    year_min = min(years) if years else "?"
-    year_max = max(years) if years else "?"
-
-    lines = []
-    lines.append("# ГЕНЕАЛОГИЧЕСКАЯ БАЗА ДАННЫХ")
-    lines.append(f"Источник: {source_name}")
-    lines.append(f"Персон в базе: {len(graph)}")
-    lines.append(f"Диапазон лет: {year_min}–{year_max}")
-    lines.append("")
-    lines.append("## ИНСТРУКЦИЯ ДЛЯ НЕЙРОСЕТИ")
-    lines.append(
-        "Ты — генеалогический ассистент. Используй ТОЛЬКО данные ниже. "
-        "Если информации нет — скажи «в данных нет этой информации». "
-        "Не выдумывай факты, даты и родственников. "
-        "При ответе указывай: имя, годы жизни, место, и как человек связан с другими "
-        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения."
-    )
-    lines.append("")
-    lines.append("## ГЕОГРАФИЯ (все места из базы)")
-    for p in sorted(places):
-        lines.append(f"- {p}")
-    lines.append("")
-    lines.append("## КАРТОЧКИ ПЕРСОН")
-    lines.append("")
-
-    name_counts = {}
-    for name in graph:
-        name_counts[name] = name_counts.get(name, 0) + 1
-
-    for name, d in graph.items():
-        dup_mark = " ⚠️ ИМЯ ВСТРЕЧАЕТСЯ НЕСКОЛЬКО РАЗ" if name_counts[name] > 1 else ""
-        lines.append(f"### {name}{dup_mark}")
-        lines.append(f"- Рождение: {d.get('birth_date', 'неизвестно')}")
-        lines.append(f"- Место рождения: {d.get('birth_place', 'неизвестно')}")
-        lines.append(f"- Смерть: {d.get('death_date', 'неизвестно')}")
-        lines.append(f"- Место смерти: {d.get('death_place', 'неизвестно')}")
-        lines.append(f"- Родители: {d.get('parents', 'неизвестно')}")
-        lines.append(f"- Супруг(а): {d.get('spouses', 'неизвестно')}")
-        lines.append(f"- Дети: {d.get('children', 'неизвестно')}")
-        lines.append("")
-
-    lines.append("## СВЯЗИ (граф родства)")
-    lines.append("Формат: Персона -> родители | супруги | дети")
-    for name, d in graph.items():
-        lines.append(
-            f"- {name} -> родители: {d.get('parents','—')}; "
-            f"супруги: {d.get('spouses','—')}; дети: {d.get('children','—')}"
-        )
-    lines.append("")
-    return "\r\n".join(lines)  # \r\n — чтобы Windows-Блокнот точно показал переносы
+    all_names = set(graph.keys())
+    return build_branch_context(graph, all_names, "ВСЯ БАЗА", source_name)
 
 
 def make_docx_from_text(text, title="Генеалогическая база для нейросети"):
@@ -245,6 +191,10 @@ def make_docx_from_text(text, title="Генеалогическая база д�
     doc.save(buf)
     buf.seek(0)
     return buf
+
+
+def safe_filename(name):
+    return re.sub(r'[^\w\-]+', '_', name, flags=re.UNICODE).strip('_')[:80]
 
 
 # --- OCR ---
@@ -325,7 +275,7 @@ def render_project_tab(tab_key, uploaded_file):
         if st.button("Сформировать", key=f"btn_env_{tab_key}"):
             docx_buffer = generate_docx_report("env", {"name": sel_person, "data": graph[sel_person]})
             st.download_button("📥 Скачать Word (.docx)", data=docx_buffer,
-                               file_name=f"env_{sel_person}.docx",
+                               file_name=f"env_{safe_filename(sel_person)}.docx",
                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
             p = graph[sel_person]
             st.markdown(f"**Блок-персона: {sel_person}**")
@@ -345,7 +295,7 @@ def render_project_tab(tab_key, uploaded_file):
                 st.success(f"Найдено: {' -> '.join(path)}")
                 docx_buffer = generate_docx_report("line", graph, path)
                 st.download_button("📥 Скачать Word (.docx)", data=docx_buffer,
-                                   file_name=f"line_{start_p}_{end_p}.docx",
+                                   file_name=f"line_{safe_filename(start_p)}_{safe_filename(end_p)}.docx",
                                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
                 for i, name in enumerate(path):
                     p = graph[name]
@@ -358,11 +308,11 @@ def render_project_tab(tab_key, uploaded_file):
             else:
                 st.error("Связь не найдена.")
 
-    # 4. Экспорт для нейросети
+    # 4. Экспорт для нейросети — ОДИН файл
     st.markdown("---")
-    st.markdown("### 🧠 Экспорт базы для нейросети (DeepSeek / Google / ChatGPT)")
+    st.markdown("### 🧠 Экспорт всей базы для нейросети (один файл)")
     st.caption("Файл содержит все карточки, связи и готовую инструкцию для LLM.")
-    if st.button("Собрать экспорт для ИИ", key=f"btn_ai_{tab_key}"):
+    if st.button("Собрать экспорт для ИИ (один файл)", key=f"btn_ai_{tab_key}"):
         ai_text = build_ai_context(graph, people,
                                    source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM"))
         st.download_button("📥 Скачать .txt (DeepSeek/Google)",
@@ -371,20 +321,4 @@ def render_project_tab(tab_key, uploaded_file):
                            mime="text/plain",
                            key=f"dl_ai_txt_{tab_key}")
         docx_buf = make_docx_from_text(ai_text)
-        st.download_button("📥 Скачать .docx (ChatGPT/Word)",
-                           data=docx_buf,
-                           file_name="genealogy_for_ai.docx",
-                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                           key=f"dl_ai_docx_{tab_key}")
-        st.text_area("Предпросмотр (первые 4000 символов):",
-                     value=ai_text[:4000], height=300)
-
-
-# --- ВКЛАДКИ ---
-tab1, tab2 = st.tabs(["Проект 1", "Проект 2"])
-with tab1:
-    uploaded_1 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_1")
-    render_project_tab("1", uploaded_1)
-with tab2:
-    uploaded_2 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_2")
-    render_project_tab("2", uploaded_2)
+        st.download_button
