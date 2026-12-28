@@ -4,12 +4,14 @@ import os
 import re
 import urllib.parse
 import docx
-from docx.shared import Pt
 from io import BytesIO
 from gedcom.parser import Parser
 from gedcom.element.individual import IndividualElement
 from gedcom.element.family import FamilyElement
 import base64
+import tempfile
+
+from gedcom_utils import build_graph, validate_graph, split_name, format_date
 
 # --- ДИЗАЙН ---
 st.set_page_config(page_title="Генеалогический помощник", page_icon="🌳", layout="wide")
@@ -24,179 +26,117 @@ st.markdown("""
 
 st.title("🌳 Генеалогический ассистент")
 
-# --- СЛОВАРЬ МЕСЯЦЕВ ---
-MONTHS_RU = {
-    'JAN': 'января', 'FEB': 'февраля', 'MAR': 'марта', 'APR': 'апреля',
-    'MAY': 'мая', 'JUN': 'июня', 'JUL': 'июля', 'AUG': 'августа',
-    'SEP': 'сентября', 'OCT': 'октября', 'NOV': 'ноября', 'DEC': 'декабря'
-}
 
-def translate_date(date_str):
-    if not date_str or date_str.lower() == "неизвестно":
-        return "неизвестно"
-    cleaned = re.sub(r'@#.*?@', '', date_str).strip()
-    for eng, rus in MONTHS_RU.items():
-        if eng in cleaned.upper():
-            cleaned = re.sub(eng, rus, cleaned, flags=re.IGNORECASE)
-            break
-    if re.search(r'\d{4}', cleaned) and 'г.' not in cleaned:
-        cleaned += ' г.'
-    return cleaned.strip()
-
-# --- ПАРСИНГ ---
+# --- ПАРСИНГ ЧЕРЕЗ ОБЩИЙ МОДУЛЬ ---
 def parse_gedcom(uploaded_file):
-    temp_path = f"temp_{uploaded_file.name}"
-    with open(temp_path, "wb") as f:
-        f.write(uploaded_file.getbuffer())
-    
-    gedcom_parser = Parser()
-    gedcom_parser.parse_file(temp_path)
-    root_elements = gedcom_parser.get_element_list()
-    
-    individuals = [el for el in root_elements if isinstance(el, IndividualElement)]
-    families = [el for el in root_elements if isinstance(el, FamilyElement)]
-    
-    id_to_name = {}
-    id_to_famc = {}
-    id_to_fams = {}
-    
-    for person in individuals:
-        p_id = person.get_pointer()
-        name = person.get_name()
-        name_str = " ".join([str(i).replace("'", "").replace('"', '') for i in name if i]) if isinstance(name, tuple) else str(name)
-        id_to_name[p_id] = name_str
-        
-        famc = [c.get_value() for c in person.get_child_elements() if c.get_tag() == 'FAMC']
-        fams = [c.get_value() for c in person.get_child_elements() if c.get_tag() == 'FAMS']
-        id_to_famc[p_id] = famc
-        id_to_fams[p_id] = fams
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".ged") as tmp:
+        tmp.write(uploaded_file.getbuffer())
+        temp_path = tmp.name
+    try:
+        gedcom_parser = Parser()
+        gedcom_parser.parse_file(temp_path)
+        root_elements = gedcom_parser.get_element_list()
 
-    family_graph = {}
-    people_list = []
-    
-    for person in individuals:
-        p_id = person.get_pointer()
-        name_str = id_to_name[p_id]
-        
-        b_date, b_place, d_date, d_place = "неизвестно", "неизвестно", "неизвестно", "неизвестно"
-        
-        for child in person.get_child_elements():
-            if child.get_tag() == 'BIRT':
-                for sub in child.get_child_elements():
-                    if sub.get_tag() == 'DATE': b_date = translate_date(sub.get_value())
-                    if sub.get_tag() == 'PLAC': b_place = sub.get_value()
-            if child.get_tag() == 'DEAT':
-                for sub in child.get_child_elements():
-                    if sub.get_tag() == 'DATE': d_date = translate_date(sub.get_value())
-                    if sub.get_tag() == 'PLAC': d_place = sub.get_value()
+        individuals = [el for el in root_elements if isinstance(el, IndividualElement)]
+        families = [el for el in root_elements if isinstance(el, FamilyElement)]
 
-        parents_names = []
-        for fam_id in id_to_famc[p_id]:
-            for fam in families:
-                if fam.get_pointer() == fam_id:
-                    for child in fam.get_child_elements():
-                        if child.get_tag() == 'HUSB' and child.get_value() in id_to_name:
-                            parents_names.append(id_to_name[child.get_value()])
-                        if child.get_tag() == 'WIFE' and child.get_value() in id_to_name:
-                            parents_names.append(id_to_name[child.get_value()])
-                            
-        children_names = []
-        spouses_names = []
-        for fam_id in id_to_fams[p_id]:
-            for fam in families:
-                if fam.get_pointer() == fam_id:
-                    for child in fam.get_child_elements():
-                        if child.get_tag() == 'CHIL' and child.get_value() in id_to_name:
-                            children_names.append(id_to_name[child.get_value()])
-                        if child.get_tag() == 'HUSB' and child.get_value() in id_to_name and child.get_value() != p_id:
-                            spouses_names.append(id_to_name[child.get_value()])
-                        if child.get_tag() == 'WIFE' and child.get_value() in id_to_name and child.get_value() != p_id:
-                            spouses_names.append(id_to_name[child.get_value()])
-                            
-        parents_str = ", ".join(parents_names) if parents_names else "неизвестно"
-        children_str = ", ".join(children_names) if children_names else "неизвестно"
-        spouses_str = ", ".join(spouses_names) if spouses_names else "неизвестно"
-        
-        family_graph[name_str] = {
-            "parents": parents_str,
-            "children": children_str,
-            "spouses": spouses_str,
-            "birth_date": b_date,
-            "birth_place": b_place,
-            "death_date": d_date,
-            "death_place": d_place,
-            "raw": f"👤 {name_str}. Рождение: {b_date}, Место: {b_place}. Смерть: {d_date}, Место: {d_place}. Родители: {parents_str}. Супруги: {spouses_str}. Дети: {children_str}."
-        }
-        people_list.append(family_graph[name_str]["raw"])
-    
-    os.remove(temp_path)
-    return people_list, family_graph
+        # приводим к формату gedcom_utils
+        people = {}
+        fams = {}
+        for person in individuals:
+            pid = person.get_pointer()
+            name = person.get_name()
+            name_str = " ".join([str(i) for i in name if i]) if isinstance(name, tuple) else str(name)
+            rec = {"names": [name_str], "birt_date": "", "birt_place": "",
+                   "deat_date": "", "deat_place": "", "sex": ""}
+            for child in person.get_child_elements():
+                if child.get_tag() == "BIRT":
+                    for sub in child.get_child_elements():
+                        if sub.get_tag() == "DATE": rec["birt_date"] = sub.get_value()
+                        if sub.get_tag() == "PLAC": rec["birt_place"] = sub.get_value()
+                if child.get_tag() == "DEAT":
+                    for sub in child.get_child_elements():
+                        if sub.get_tag() == "DATE": rec["deat_date"] = sub.get_value()
+                        if sub.get_tag() == "PLAC": rec["deat_place"] = sub.get_value()
+                if child.get_tag() == "SEX":
+                    rec["sex"] = child.get_value()
+            people[pid] = rec
 
-# --- ГЕНЕРАТОР ССЫЛОК (Улучшенный) ---
+        for fam in families:
+            fid = fam.get_pointer()
+            rec = {"husb": [], "wife": [], "chil": []}
+            for child in fam.get_child_elements():
+                if child.get_tag() == "HUSB": rec["husb"].append(child.get_value())
+                if child.get_tag() == "WIFE": rec["wife"].append(child.get_value())
+                if child.get_tag() == "CHIL": rec["chil"].append(child.get_value())
+            fams[fid] = rec
+
+        return build_graph(people, fams)
+    finally:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+
+# --- ГЕНЕРАТОР ССЫЛОК ---
 def generate_archive_links(person_name, data):
-    # Очищаем имя от скобок и лишних символов
     clean_name = re.sub(r'\(.*?\)', '', person_name).strip()
     parts = clean_name.split()
-    
-    # Пытаемся вытащить фамилию (обычно последняя) и имя (первая)
     surname = parts[-1] if len(parts) > 1 else ""
     firstname = parts[0] if len(parts) > 0 else ""
-    
     b_date = data.get("birth_date", "неизвестно")
     year_match = re.search(r'\d{4}', b_date)
     year = year_match.group(0) if year_match else ""
-    
     place = data.get("birth_place", "неизвестно")
     if place == "неизвестно": place = ""
-    
+
     q_full = urllib.parse.quote(clean_name)
     q_surname = urllib.parse.quote(surname)
     q_first = urllib.parse.quote(firstname)
     q_place = urllib.parse.quote(place)
     q_year = urllib.parse.quote(year)
-    
-    links = {}
-    links["Яндекс.Архивы"] = f"https://ya.ru/archive/search?text={q_full}+{q_year}+{q_place}"
-    links["Память Народа"] = f"https://pamyat-naroda.ru/heroes/?last_name={q_surname}&first_name={q_first}&date_birth={q_year}&place_birth={q_place}"
-    links["Первая Мировая"] = f"https://gwar.mil.ru/heroes/?last_name={q_surname}&first_name={q_first}&date_birth={q_year}"
-    links["Familio"] = f"https://familio.org/search?query={q_full}"
-    links["Открытый список"] = f"https://ru.openlist.wiki/index.php?title=Служебная:Поиск&search={q_full}+{q_year}"
-    links["Бессмертный барак"] = f"https://bessmertnybarak.com/search/?q={q_full}+{q_year}"
-    return links
+
+    return {
+        "Яндекс.Архивы": f"https://ya.ru/archive/search?text={q_full}+{q_year}+{q_place}",
+        "Память Народа": f"https://pamyat-naroda.ru/heroes/?last_name={q_surname}&first_name={q_first}&date_birth={q_year}&place_birth={q_place}",
+        "Первая Мировая": f"https://gwar.mil.ru/heroes/?last_name={q_surname}&first_name={q_first}&date_birth={q_year}",
+        "Familio": f"https://familio.org/search?query={q_full}",
+        "Открытый список": f"https://ru.openlist.wiki/index.php?title=Служебная:Поиск&search={q_full}+{q_year}",
+        "Бессмертный барак": f"https://bessmertnybarak.com/search/?q={q_full}+{q_year}",
+    }
+
 
 # --- ОТЧЕТЫ ---
 def find_path(start_name, end_name, family_graph):
-    if start_name not in family_graph or end_name not in family_graph: return None
+    if start_name not in family_graph or end_name not in family_graph:
+        return None
     queue = [[start_name]]
-    visited = set()
+    visited = {start_name}
     while queue:
         path = queue.pop(0)
         node = path[-1]
-        if node == end_name: return path
-        if node not in visited:
-            visited.add(node)
-            connections = []
-            if family_graph[node]["parents"] != "неизвестно":
-                connections.extend([p.strip() for p in family_graph[node]["parents"].split(",")])
-            if family_graph[node]["children"] != "неизвестно":
-                connections.extend([c.strip() for c in family_graph[node]["children"].split(",")])
-            for conn in connections:
-                if conn in family_graph and conn not in visited:
-                    new_path = list(path)
-                    new_path.append(conn)
-                    queue.append(new_path)
+        if node == end_name:
+            return path
+        connections = []
+        for key in ("parents", "children", "spouses"):
+            val = family_graph[node].get(key, "неизвестно")
+            if val and val != "неизвестно":
+                connections.extend([x.strip() for x in val.split(",")])
+        for conn in connections:
+            if conn in family_graph and conn not in visited:
+                visited.add(conn)
+                queue.append(path + [conn])
     return None
+
 
 def generate_docx_report(report_type, data, path_names=None):
     doc = docx.Document()
-    if report_type == "env":
-        title = f"ОТЧЕТ ОБ ОКРУЖЕНИИ: {data['name']}"
-    else:
-        title = "ГЕНЕАЛОГИЧЕСКИЙ ОТЧЕТ (ПРЯМАЯ ЛИНИЯ)"
+    title = f"ОТЧЕТ ОБ ОКРУЖЕНИИ: {data['name']}" if report_type == "env" else "ГЕНЕАЛОГИЧЕСКИЙ ОТЧЕТ (ПРЯМАЯ ЛИНИЯ)"
     doc.add_heading(title, 0)
-    
+
     if report_type == "env":
-        p = data['data']
+        p = data["data"]
         doc.add_heading(f"Блок-персона: {data['name']}", level=1)
         doc.add_paragraph(f"Родился: {p['birth_date']} ({p['birth_place']})")
         doc.add_paragraph(f"Умер: {p['death_date']} ({p['death_place']})")
@@ -209,13 +149,12 @@ def generate_docx_report(report_type, data, path_names=None):
         doc.add_heading("Цепочка поколений", level=1)
         for i, name in enumerate(path_names):
             p = data[name]
-            parent_in_line = path_names[i-1] if i > 0 else "Неизвестен (начало линии)"
-            child_in_line = path_names[i+1] if i < len(path_names)-1 else "Неизвестен (конец линии)"
+            parent_in_line = path_names[i - 1] if i > 0 else "Неизвестен (начало линии)"
+            child_in_line = path_names[i + 1] if i < len(path_names) - 1 else "Неизвестен (конец линии)"
             doc.add_heading(f"Блок-персона: {name}", level=2)
             doc.add_paragraph(f"Родился: {p['birth_date']} ({p['birth_place']})")
             doc.add_paragraph(f"Умер: {p['death_date']} ({p['death_place']})")
-            doc.add_paragraph(f"Родитель (по линии): {parent_in_line}")
-            doc.add_paragraph(f"Ребенок (по линии): {child_in_line}")
+            doc.add_paragraph(f"Связь по линии: {parent_in_line} <-> {name} <-> {child_in_line}")
             doc.add_paragraph(f"Супруг(а): {p['spouses']}")
             doc.add_paragraph("Доказательная база: [Вставьте сканы]")
     buffer = BytesIO()
@@ -223,33 +162,107 @@ def generate_docx_report(report_type, data, path_names=None):
     buffer.seek(0)
     return buffer
 
-# --- OCR (ЧЕРЕЗ YANDEX VISION) ---
+
+# --- ЭКСПОРТ ДЛЯ НЕЙРОСЕТИ ---
+def build_ai_context(graph, people_list, source_name="GEDCOM"):
+    places = set()
+    years = []
+    for name, d in graph.items():
+        for key in ("birth_place", "death_place"):
+            if d.get(key) and d[key] != "неизвестно":
+                places.add(d[key])
+        for key in ("birth_date", "death_date"):
+            m = re.search(r'\d{4}', d.get(key, "") or "")
+            if m:
+                years.append(int(m.group(0)))
+    year_min = min(years) if years else "?"
+    year_max = max(years) if years else "?"
+
+    lines = [
+        "# ГЕНЕАЛОГИЧЕСКАЯ БАЗА ДАННЫХ",
+        f"Источник: {source_name}",
+        f"Персон в базе: {len(graph)}",
+        f"Диапазон лет: {year_min}–{year_max}",
+        "",
+        "## ИНСТРУКЦИЯ ДЛЯ НЕЙРОСЕТИ",
+        "Ты — генеалогический ассистент. Используй ТОЛЬКО данные ниже. "
+        "Если информации нет — скажи «в данных нет этой информации». "
+        "Не выдумывай факты, даты и родственников. "
+        "При ответе указывай: имя, годы жизни, место, и как человек связан с другими "
+        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения.",
+        "",
+        "## ГЕОГРАФИЯ (все места из базы)",
+    ]
+    for p in sorted(places):
+        lines.append(f"- {p}")
+    lines.append("")
+    lines.append("## КАРТОЧКИ ПЕРСОН")
+    lines.append("")
+
+    name_counts = {}
+    for name in graph:
+        name_counts[name] = name_counts.get(name, 0) + 1
+
+    for name, d in graph.items():
+        dup_mark = " ⚠️ ИМЯ ВСТРЕЧАЕТСЯ НЕСКОЛЬКО РАЗ" if name_counts[name] > 1 else ""
+        lines += [
+            f"### {name}{dup_mark}",
+            f"- Рождение: {d.get('birth_date', 'неизвестно')}",
+            f"- Место рождения: {d.get('birth_place', 'неизвестно')}",
+            f"- Смерть: {d.get('death_date', 'неизвестно')}",
+            f"- Место смерти: {d.get('death_place', 'неизвестно')}",
+            f"- Родители: {d.get('parents', 'неизвестно')}",
+            f"- Супруг(а): {d.get('spouses', 'неизвестно')}",
+            f"- Дети: {d.get('children', 'неизвестно')}",
+            "",
+        ]
+
+    lines.append("## СВЯЗИ (граф родства)")
+    lines.append("Формат: Персона -> родители | супруги | дети")
+    for name, d in graph.items():
+        lines.append(
+            f"- {name} -> родители: {d.get('parents','—')}; "
+            f"супруги: {d.get('spouses','—')}; дети: {d.get('children','—')}"
+        )
+    return "\n".join(lines)
+
+
+def make_docx_from_text(text, title="Генеалогическая база для нейросети"):
+    doc = docx.Document()
+    doc.add_heading(title, 0)
+    for line in text.split("\n"):
+        if line.startswith("### "):
+            doc.add_heading(line[4:], level=2)
+        elif line.startswith("## "):
+            doc.add_heading(line[3:], level=1)
+        elif line.startswith("# "):
+            doc.add_heading(line[2:], level=0)
+        elif line.startswith("- "):
+            doc.add_paragraph(line[2:], style="List Bullet")
+        else:
+            doc.add_paragraph(line)
+    buf = BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+
+# --- OCR ---
 def recognize_text(image_bytes):
     api_key = st.secrets["YANDEX_API_KEY"]
     folder_id = st.secrets["YANDEX_FOLDER_ID"]
-    
-    # Кодируем картинку в base64
     encoded_image = base64.b64encode(image_bytes).decode('utf-8')
-    
     url = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
     headers = {"Authorization": f"Api-Key {api_key}", "Content-Type": "application/json"}
-    
     prompt = "Распознай весь рукописный и печатный текст на этом изображении. Выведи только текст, без лишних комментариев."
-    
     payload = {
         "modelUri": f"gpt://{folder_id}/yandexgpt-vision/latest",
         "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": 2000},
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded_image}"}}
-                ]
-            }
-        ]
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded_image}"}}
+        ]}]
     }
-    
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=120)
         response.raise_for_status()
@@ -257,150 +270,121 @@ def recognize_text(image_bytes):
     except Exception as e:
         return f"Ошибка распознавания: {e}"
 
+
+# --- УНИВЕРСАЛЬНАЯ ВКЛАДКА ---
+def render_project_tab(tab_key, uploaded_file):
+    if uploaded_file is not None:
+        if st.session_state.get(f"file_{tab_key}") != uploaded_file.name:
+            with st.spinner("Обрабатываю..."):
+                people, graph = parse_gedcom(uploaded_file)
+                st.session_state[f"people_{tab_key}"] = people
+                st.session_state[f"graph_{tab_key}"] = graph
+                st.session_state[f"file_{tab_key}"] = uploaded_file.name
+
+    if f"graph_{tab_key}" not in st.session_state:
+        return
+
+    graph = st.session_state[f"graph_{tab_key}"]
+    people = st.session_state[f"people_{tab_key}"]
+    st.success(f"Дерево загружено! Найдено: {len(people)}")
+
+    warnings = validate_graph(graph)
+    if warnings:
+        with st.expander(f"⚠️ Найдено аномалий: {len(warnings)}"):
+            for w in warnings[:50]:
+                st.write(w)
+
+    # 1. Ссылки
+    st.markdown("### 🔗 Генератор ссылок для поиска в архивах")
+    search_person = st.selectbox("Выберите персону:", list(graph.keys()), key=f"sel_link_{tab_key}")
+    if st.button("Сгенерировать ссылки", key=f"btn_link_{tab_key}"):
+        p_data = graph[search_person]
+        links = generate_archive_links(search_person, p_data)
+        st.markdown(f"**Ссылки для поиска:** {search_person}")
+        st.caption(f"Год: {p_data['birth_date']} | Место: {p_data['birth_place']}")
+        cols = st.columns(2)
+        for i, (name, url) in enumerate(links.items()):
+            with cols[i % 2]:
+                st.link_button(name, url, use_container_width=True)
+
+    # 2. OCR
+    st.markdown("---")
+    st.markdown("### 📷 Распознавание текста (OCR)")
+    uploaded_image = st.file_uploader("Загрузите скан/фото документа", type=["jpg", "jpeg", "png"], key=f"ocr_{tab_key}")
+    if uploaded_image is not None and st.button("Распознать текст", key=f"btn_ocr_{tab_key}"):
+        with st.spinner("Отправляю в Yandex Vision..."):
+            text = recognize_text(uploaded_image.getvalue())
+            st.text_area("Распознанный текст:", value=text, height=300)
+
+    # 3. Отчеты
+    st.markdown("---")
+    st.markdown("### 📊 Генератор отчетов")
+    report_type = st.radio("Тип отчета:", ["Окружение", "Прямая линия"], horizontal=True, key=f"radio_{tab_key}")
+    if report_type == "Окружение":
+        sel_person = st.selectbox("Выберите персону:", list(graph.keys()), key=f"sel_env_{tab_key}")
+        if st.button("Сформировать", key=f"btn_env_{tab_key}"):
+            docx_buffer = generate_docx_report("env", {"name": sel_person, "data": graph[sel_person]})
+            st.download_button("📥 Скачать Word (.docx)", data=docx_buffer,
+                               file_name=f"env_{sel_person}.docx",
+                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            p = graph[sel_person]
+            st.markdown(f"**Блок-персона: {sel_person}**")
+            st.write(f"Родился: {p['birth_date']} ({p['birth_place']})")
+            st.write(f"Умер: {p['death_date']} ({p['death_place']})")
+            st.write(f"Родители: {p['parents']}")
+            st.write(f"Супруг(а): {p['spouses']}")
+            st.write(f"Дети: {p['children']}")
+    else:
+        all_names = list(graph.keys())
+        col1, col2 = st.columns(2)
+        with col1: start_p = st.selectbox("Старший:", all_names, key=f"s_{tab_key}")
+        with col2: end_p = st.selectbox("Младший:", all_names, key=f"e_{tab_key}")
+        if st.button("Построить линию", key=f"btn_line_{tab_key}"):
+            path = find_path(start_p, end_p, graph)
+            if path:
+                st.success(f"Найдено: {' -> '.join(path)}")
+                docx_buffer = generate_docx_report("line", graph, path)
+                st.download_button("📥 Скачать Word (.docx)", data=docx_buffer,
+                                   file_name=f"line_{start_p}_{end_p}.docx",
+                                   mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                for i, name in enumerate(path):
+                    p = graph[name]
+                    parent = path[i - 1] if i > 0 else "Начало"
+                    child = path[i + 1] if i < len(path) - 1 else "Конец"
+                    st.markdown(f"**{name}**")
+                    st.write(f"Род: {p['birth_date']} - {p['death_date']}")
+                    st.write(f"Линия: {parent} -> {name} -> {child}")
+                    st.write(f"Супруг(а): {p['spouses']}")
+            else:
+                st.error("Связь не найдена.")
+
+    # 4. Экспорт для нейросети
+    st.markdown("---")
+    st.markdown("### 🧠 Экспорт базы для нейросети (DeepSeek / Google / ChatGPT)")
+    st.caption("Файл содержит все карточки, связи и готовую инструкцию для LLM.")
+    if st.button("Собрать экспорт для ИИ", key=f"btn_ai_{tab_key}"):
+        ai_text = build_ai_context(graph, people,
+                                   source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM"))
+        st.download_button("📥 Скачать .txt (DeepSeek/Google)",
+                           data=ai_text.encode("utf-8"),
+                           file_name="genealogy_for_ai.txt",
+                           mime="text/plain",
+                           key=f"dl_ai_txt_{tab_key}")
+        docx_buf = make_docx_from_text(ai_text)
+        st.download_button("📥 Скачать .docx (ChatGPT/Word)",
+                           data=docx_buf,
+                           file_name="genealogy_for_ai.docx",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           key=f"dl_ai_docx_{tab_key}")
+        st.text_area("Предпросмотр (первые 4000 символов):",
+                     value=ai_text[:4000], height=300)
+
+
 # --- ВКЛАДКИ ---
 tab1, tab2 = st.tabs(["Проект 1", "Проект 2"])
-
 with tab1:
-    uploaded_file_1 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_1")
-    if uploaded_file_1 is not None:
-        if "people_1" not in st.session_state:
-            with st.spinner("Обрабатываю..."):
-                st.session_state.people_1, st.session_state.graph_1 = parse_gedcom(uploaded_file_1)
-    
-    if "people_1" in st.session_state:
-        st.success(f"Дерево загружено! Найдено: {len(st.session_state.people_1)}")
-        
-        # 1. Генератор ссылок
-        st.markdown("### 🔗 Генератор ссылок для поиска в архивах")
-        search_person = st.selectbox("Выберите персону:", list(st.session_state.graph_1.keys()), key="sel_link_1")
-        
-        if st.button("Сгенерировать ссылки"):
-            p_data = st.session_state.graph_1[search_person]
-            links = generate_archive_links(search_person, p_data)
-            
-            st.markdown(f"**Ссылки для поиска:** {search_person}")
-            st.caption(f"Год: {p_data['birth_date']} | Место: {p_data['birth_place']}")
-            
-            cols = st.columns(2)
-            for i, (name, url) in enumerate(links.items()):
-                with cols[i % 2]:
-                    st.link_button(name, url, use_container_width=True)
-
-        # 2. Блок OCR
-        st.markdown("---")
-        st.markdown("### 📷 Распознавание текста (OCR)")
-        uploaded_image = st.file_uploader("Загрузите скан/фото документа", type=["jpg", "jpeg", "png"], key="ocr_1")
-        if uploaded_image is not None:
-            if st.button("Распознать текст", key="btn_ocr_1"):
-                with st.spinner("Отправляю в Yandex Vision..."):
-                    img_bytes = uploaded_image.getvalue()
-                    text = recognize_text(img_bytes)
-                    st.text_area("Распознанный текст:", value=text, height=300)
-
-        # 3. Отчеты
-        st.markdown("---")
-        st.markdown("### 📊 Генератор отчетов")
-        report_type = st.radio("Тип отчета:", ["Окружение", "Прямая линия"], horizontal=True)
-        
-        if report_type == "Окружение":
-            sel_person = st.selectbox("Выберите персону:", list(st.session_state.graph_1.keys()), key="sel_env_1")
-            if st.button("Сформировать"):
-                docx_buffer = generate_docx_report("env", {"name": sel_person, "data": st.session_state.graph_1[sel_person]})
-                st.download_button("📥 Скачать Word (.docx)", data=docx_buffer, file_name=f"env_{sel_person}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                p = st.session_state.graph_1[sel_person]
-                st.markdown(f"**Блок-персона: {sel_person}**")
-                st.write(f"Родился: {p['birth_date']} ({p['birth_place']})")
-                st.write(f"Умер: {p['death_date']} ({p['death_place']})")
-                st.write(f"Родители: {p['parents']}")
-                st.write(f"Супруг(а): {p['spouses']}")
-                st.write(f"Дети: {p['children']}")
-        else:
-            all_names = list(st.session_state.graph_1.keys())
-            col1, col2 = st.columns(2)
-            with col1: start_p = st.selectbox("Старший:", all_names, key="s1")
-            with col2: end_p = st.selectbox("Младший:", all_names, key="e1")
-            if st.button("Построить линию"):
-                path = find_path(start_p, end_p, st.session_state.graph_1)
-                if path:
-                    st.success(f"Найдено: {' -> '.join(path)}")
-                    docx_buffer = generate_docx_report("line", st.session_state.graph_1, path)
-                    st.download_button("📥 Скачать Word (.docx)", data=docx_buffer, file_name=f"line_{start_p}_{end_p}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                    for i, name in enumerate(path):
-                        p = st.session_state.graph_1[name]
-                        parent = path[i-1] if i > 0 else "Начало"
-                        child = path[i+1] if i < len(path)-1 else "Конец"
-                        st.markdown(f"**{name}**")
-                        st.write(f"Род: {p['birth_date']} - {p['death_date']}")
-                        st.write(f"Линия: {parent} -> {name} -> {child}")
-                        st.write(f"Супруг(а): {p['spouses']}")
-                else:
-                    st.error("Связь не найдена.")
-
+    uploaded_1 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_1")
+    render_project_tab("1", uploaded_1)
 with tab2:
-    uploaded_file_2 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_2")
-    if uploaded_file_2 is not None:
-        if "people_2" not in st.session_state:
-            with st.spinner("Обрабатываю..."):
-                st.session_state.people_2, st.session_state.graph_2 = parse_gedcom(uploaded_file_2)
-    
-    if "people_2" in st.session_state:
-        st.success(f"Дерево загружено! Найдено: {len(st.session_state.people_2)}")
-        
-        st.markdown("### 🔗 Генератор ссылок для поиска в архивах")
-        search_person_2 = st.selectbox("Выберите персону:", list(st.session_state.graph_2.keys()), key="sel_link_2")
-        if st.button("Сгенерировать ссылки", key="btn_link_2"):
-            p_data_2 = st.session_state.graph_2[search_person_2]
-            links_2 = generate_archive_links(search_person_2, p_data_2)
-            st.markdown(f"**Ссылки для поиска:** {search_person_2}")
-            st.caption(f"Год: {p_data_2['birth_date']} | Место: {p_data_2['birth_place']}")
-            cols_2 = st.columns(2)
-            for i, (name, url) in enumerate(links_2.items()):
-                with cols_2[i % 2]:
-                    st.link_button(name, url, use_container_width=True)
-
-        st.markdown("---")
-        st.markdown("### 📷 Распознавание текста (OCR)")
-        uploaded_image_2 = st.file_uploader("Загрузите скан/фото документа", type=["jpg", "jpeg", "png"], key="ocr_2")
-        if uploaded_image_2 is not None:
-            if st.button("Распознать текст", key="btn_ocr_2"):
-                with st.spinner("Отправляю в Yandex Vision..."):
-                    img_bytes_2 = uploaded_image_2.getvalue()
-                    text_2 = recognize_text(img_bytes_2)
-                    st.text_area("Распознанный текст:", value=text_2, height=300)
-
-        st.markdown("---")
-        st.markdown("### 📊 Генератор отчетов")
-        report_type_2 = st.radio("Тип отчета:", ["Окружение", "Прямая линия"], horizontal=True, key="radio_2")
-        if report_type_2 == "Окружение":
-            sel_person_2 = st.selectbox("Выберите персону:", list(st.session_state.graph_2.keys()), key="sel_env_2")
-            if st.button("Сформировать", key="btn_env_2"):
-                docx_buffer = generate_docx_report("env", {"name": sel_person_2, "data": st.session_state.graph_2[sel_person_2]})
-                st.download_button("📥 Скачать Word (.docx)", data=docx_buffer, file_name=f"env_{sel_person_2}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                p = st.session_state.graph_2[sel_person_2]
-                st.markdown(f"**Блок-персона: {sel_person_2}**")
-                st.write(f"Родился: {p['birth_date']} ({p['birth_place']})")
-                st.write(f"Умер: {p['death_date']} ({p['death_place']})")
-                st.write(f"Родители: {p['parents']}")
-                st.write(f"Супруг(а): {p['spouses']}")
-                st.write(f"Дети: {p['children']}")
-        else:
-            all_names_2 = list(st.session_state.graph_2.keys())
-            col1, col2 = st.columns(2)
-            with col1: start_p_2 = st.selectbox("Старший:", all_names_2, key="s2")
-            with col2: end_p_2 = st.selectbox("Младший:", all_names_2, key="e2")
-            if st.button("Построить линию", key="btn_line_2"):
-                path_2 = find_path(start_p_2, end_p_2, st.session_state.graph_2)
-                if path_2:
-                    st.success(f"Найдено: {' -> '.join(path_2)}")
-                    docx_buffer = generate_docx_report("line", st.session_state.graph_2, path_2)
-                    st.download_button("📥 Скачать Word (.docx)", data=docx_buffer, file_name=f"line_{start_p_2}_{end_p_2}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                    for i, name in enumerate(path_2):
-                        p = st.session_state.graph_2[name]
-                        parent = path_2[i-1] if i > 0 else "Начало"
-                        child = path_2[i+1] if i < len(path_2)-1 else "Конец"
-                        st.markdown(f"**{name}**")
-                        st.write(f"Род: {p['birth_date']} - {p['death_date']}")
-                        st.write(f"Линия: {parent} -> {name} -> {child}")
-                        st.write(f"Супруг(а): {p['spouses']}")
-                else:
-                    st.error("Связь не найдена.")
+    uploaded_2 = st.file_uploader("Загрузите GEDCOM файл (.ged)", type=["ged"], key="upload_2")
+    render_project_tab("2", uploaded_2)
