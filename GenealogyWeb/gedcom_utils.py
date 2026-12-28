@@ -1,12 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся от верхних предков (без родителей) по правилам приоритета:
-  1) есть дети, нет родителей, нет супруга;
-  2) есть дети, нет родителей, есть супруг (у супруга тоже нет родителей);
-  3) если у супруга есть родители — главнее тот, у кого есть родители.
-Фамилия с >= 5 персонами — отдельная ветка.
-Обход вниз: все дети (все браки) + все супруги на каждом кровном узле.
+Ветки строятся от верхних предков; имя ветки — фамилия первого реального
+предка (заглушки «Неизвестно» корнем не становятся).
 """
 import re
 
@@ -224,7 +220,7 @@ def normalize_surname(s):
     if not s:
         return ""
     s = s.strip("(),.")
-    if not s or s == "неизвестно":
+    if not s or s.lower() == "неизвестно":
         return ""
     if s.endswith("ая"):
         return s[:-2] + "ий"
@@ -269,6 +265,16 @@ def get_surname(name):
     return dev or main or "Без фамилии"
 
 
+def _is_stub_name(name):
+    """Заглушка вида 'Неизвестно (ID @I1539@)', 'неизвестно', 'неизвестный'."""
+    low = name.lower().strip()
+    if low.startswith("неизвестн"):
+        return True
+    if low.startswith("без фамилии"):
+        return True
+    return False
+
+
 def _split_val(val):
     if not val or val == "неизвестно":
         return []
@@ -295,12 +301,6 @@ def _birth_year(graph, name):
 # ==================== ПОИСК РОДОНАЧАЛЬНИКОВ ====================
 
 def find_top_ancestors(graph):
-    """
-    Верхние предки:
-    1) есть дети, нет родителей, нет супруга;
-    2) есть дети, нет родителей, есть супруг (у супруга тоже нет родителей);
-    3) если у супруга есть родители — главнее тот, у кого есть родители.
-    """
     top = []
     for name, d in graph.items():
         if _has_parents(graph, name):
@@ -316,15 +316,11 @@ def find_top_ancestors(graph):
         any_spouse_has_parents = any(_has_parents(graph, sp) for sp in spouses if sp in graph)
         if not any_spouse_has_parents:
             top.append((2, name))
-        else:
-            # корень будет на стороне супруга, у которого есть родители (поднимемся выше)
-            pass
 
     return top
 
 
 def collect_descendants(graph, root):
-    """BFS вниз: дети + супруги на каждом кровном узле (все браки)."""
     branch = set()
     visited = set()
     queue = [root]
@@ -345,46 +341,80 @@ def collect_descendants(graph, root):
     return branch
 
 
+def _resolve_branch_surname(graph, root, branch):
+    """
+    Имя ветки: фамилия корня, если она реальная.
+    Если корень — заглушка «Неизвестно», ищем первую реальную фамилию
+    среди потомков (по BFS), иначе среди супругов/родителей корня.
+    """
+    main, dev = _extract_surnames_from_name(root)
+    sn = normalize_surname(dev or main)
+    if sn and not _is_stub_name(root):
+        return sn
+
+    # BFS вниз по потомкам, ищем первую реальную фамилию
+    queue = [root]
+    visited = set()
+    while queue:
+        node = queue.pop(0)
+        if node in visited:
+            continue
+        visited.add(node)
+
+        for ch in _split_val(graph.get(node, {}).get("children")):
+            if ch in graph:
+                cmain, cdev = _extract_surnames_from_name(ch)
+                csn = normalize_surname(cdev or cmain)
+                if csn and not _is_stub_name(ch):
+                    return csn
+                queue.append(ch)
+
+    # fallback: супруг корня
+    for sp in _split_val(graph.get(root, {}).get("spouses")):
+        if sp in graph:
+            smain, sdev = _extract_surnames_from_name(sp)
+            ssn = normalize_surname(sdev or smain)
+            if ssn and not _is_stub_name(sp):
+                return ssn
+
+    return "Без фамилии"
+
+
 def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=9999):
-    surname_groups = {}
+    # 1. Частоты фамилий (по нормализованной фамилии, с учётом девичьей в скобках)
+    surname_counts = {}
     for name in graph:
         main, dev = _extract_surnames_from_name(name)
         for s in (main, dev):
-            if not s:
-                continue
             sn = normalize_surname(s)
-            if not sn:
-                continue
-            surname_groups.setdefault(sn, set()).add(name)
+            if sn:
+                surname_counts[sn] = surname_counts.get(sn, 0) + 1
 
+    # 2. Верхние предки
     top = find_top_ancestors(graph)
 
     branches = {}
-    for sn, members in surname_groups.items():
-        if len(members) < min_branch_size:
+
+    for pr, root in top:
+        # если корень — заглушка, пропускаем (его потомки будут обработаны от реальных предков)
+        if _is_stub_name(root):
             continue
 
-        roots_for_sn = []
-        for pr, rname in top:
-            main, dev = _extract_surnames_from_name(rname)
-            if normalize_surname(main) == sn or (dev and normalize_surname(dev) == sn):
-                roots_for_sn.append((pr, rname))
+        branch = collect_descendants(graph, root)
+        sn = _resolve_branch_surname(graph, root, branch)
 
-        if root_hints and sn in root_hints and root_hints[sn] in graph:
-            root = root_hints[sn]
-        elif roots_for_sn:
-            roots_for_sn.sort(
-                key=lambda x: (x[0], _birth_year(graph, x[1]) is None, _birth_year(graph, x[1]) or 9999)
-            )
-            root = roots_for_sn[0][1]
+        if not sn or sn == "Без фамилии":
+            continue
+
+        # порог: фамилия должна встречаться >= 5 раз в базе
+        if surname_counts.get(sn, 0) < min_branch_size:
+            continue
+
+        # если такая ветка уже есть — объединяем (дубликаты людей допускаются)
+        if sn in branches:
+            branches[sn] |= branch
         else:
-            cand = [m for m in members if normalize_surname(_extract_surnames_from_name(m)[0]) == sn]
-            if not cand:
-                cand = list(members)
-            with_year = [(m, _birth_year(graph, m)) for m in cand if _birth_year(graph, m) is not None]
-            root = min(with_year, key=lambda x: x[1])[0] if with_year else cand[0]
-
-        branches[sn] = collect_descendants(graph, root)
+            branches[sn] = branch
 
     return branches
 
