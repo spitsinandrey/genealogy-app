@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
+Ветки строятся от древнейшего родоначальника каждой фамилии по кровному родству.
 """
 import re
 
@@ -183,10 +184,10 @@ def validate_graph(graph):
     return warnings
 
 
-# ==================== ФАМИЛИИ И ВЕТКИ ====================
+# ==================== ФАМИЛИИ ====================
 
 def normalize_surname(s):
-    """Склоняет фамилию к мужскому варианту (для русских окончаний)."""
+    """Приводит фамилию к мужскому варианту."""
     if not s:
         return ""
     s = s.strip("(),.")
@@ -217,9 +218,8 @@ def normalize_surname(s):
 
 def _extract_surnames_from_name(name):
     """
-    Возвращает (основная, девичья).
-    'Чистякова (Логачева)' -> ('Чистякова', 'Логачева')
-    'Агафия Ивановна Толокнова' -> ('Толокнова', None)
+    ('Чистякова (Логачева)') -> ('Чистякова', 'Логачева')
+    ('Агафия Ивановна Толокнова') -> ('Толокнова', None)
     """
     m = re.search(r"\(([^()]+)\)", name)
     devichya = None
@@ -236,14 +236,8 @@ def _extract_surnames_from_name(name):
 
 
 def get_surname(name):
-    """Основная фамилия: приоритет — девичья в скобках, иначе последний токен."""
-    main, devichya = _extract_surnames_from_name(name)
-    return devichya or main or "Без фамилии"
-
-
-def _raw_surname(name):
-    main, _ = _extract_surnames_from_name(name)
-    return main
+    main, dev = _extract_surnames_from_name(name)
+    return dev or main or "Без фамилии"
 
 
 def _parent_names(graph, name):
@@ -254,118 +248,91 @@ def _parent_names(graph, name):
     return [x.strip() for x in val.split(",") if x.strip()]
 
 
-def _find_father_mother(graph, name):
-    """Пытается определить отца и мать по полу/порядку родителей."""
-    parents = _parent_names(graph, name)
-    father = mother = None
-    for p in parents:
-        sex = graph.get(p, {}).get("sex", "")
-        if sex == "M" and not father:
-            father = p
-        elif sex == "F" and not mother:
-            mother = p
-    if not father and parents:
-        father = parents[0]
-    if not mother and len(parents) > 1:
-        mother = parents[1]
-    return father, mother
+def _children_names(graph, name):
+    d = graph.get(name, {})
+    val = d.get("children", "неизвестно")
+    if not val or val == "неизвестно":
+        return []
+    return [x.strip() for x in val.split(",") if x.strip()]
 
 
-def _collect_descendants(graph, root_name):
-    """Все потомки по крови/браку (BFS по родителям/детям/супругам), ограниченно."""
+def _birth_year(graph, name):
+    m = re.search(r"\d{4}", graph.get(name, {}).get("birth_date", "") or "")
+    return int(m.group(0)) if m else None
+
+
+# ==================== КРОВНЫЕ ВЕТКИ ОТ РОДОНАЧАЛЬНИКА ====================
+
+def split_into_branches(graph, min_branch_size=1, max_branches=9999):
+    """
+    1) Для каждой мужской фамилии находим самого древнего представителя (родоначальника).
+    2) От него строим кровных потомков (по детям), даже если у них другая фамилия.
+    3) Если человек — кровный потомок двух родоначальников, он попадает в обе ветки (дублируется).
+    """
+    # 1. Группируем по нормализованной (мужской) фамилии
+    surname_groups = {}
+    for name in graph:
+        main, dev = _extract_surnames_from_name(name)
+        for s in (main, dev):
+            if not s:
+                continue
+            sn = normalize_surname(s)
+            if not sn:
+                continue
+            surname_groups.setdefault(sn, set()).add(name)
+
+    # 2. Для каждой фамилии ищем родоначальника (самый древний по году рождения)
+    branches = {}
+    for sn, members in surname_groups.items():
+        # кандидаты — те, у кого фамилия совпадает с sn (мужчина или женщина с девичьей sn)
+        candidates = []
+        for m in members:
+            main, dev = _extract_surnames_from_name(m)
+            if normalize_surname(main) == sn or (dev and normalize_surname(dev) == sn):
+                candidates.append(m)
+        if not candidates:
+            candidates = list(members)
+
+        # самый древний: min по году рождения; если год неизвестен — не выбираем
+        with_year = [(m, _birth_year(graph, m)) for m in candidates if _birth_year(graph, m) is not None]
+        if with_year:
+            root = min(with_year, key=lambda x: x[1])[0]
+        else:
+            # нет дат — берём того, у кого нет родителей в графе (верхний)
+            roots = [m for m in candidates if not _parent_names(graph, m)]
+            root = roots[0] if roots else candidates[0]
+
+        # 3. Строим всех кровных потомков от root
+        descendants = set()
+        queue = [root]
+        while queue:
+            node = queue.pop(0)
+            if node in descendants:
+                continue
+            descendants.add(node)
+            for child in _children_names(graph, node):
+                if child in graph and child not in descendants:
+                    queue.append(child)
+
+        # 4. Добавляем в ветку: родоначальника + всех потомков
+        branches[sn] = descendants
+
+    return branches
+
+
+def collect_lineage(graph, root_name):
+    """Совместимость со старым именем."""
     if root_name not in graph:
         return {root_name}
     visited = {root_name}
     queue = [root_name]
     while queue:
         node = queue.pop(0)
-        d = graph.get(node, {})
-        for key in ("parents", "children", "spouses"):
-            val = d.get(key, "неизвестно")
-            if not val or val == "неизвестно":
-                continue
-            for conn in [x.strip() for x in val.split(",")]:
-                if conn in graph and conn not in visited:
-                    visited.add(conn)
-                    queue.append(conn)
+        for child in _children_names(graph, node):
+            if child in graph and child not in visited:
+                visited.add(child)
+                queue.append(child)
     return visited
-
-
-def collect_lineage(graph, root_name):
-    """Совместимость со старым именем."""
-    return _collect_descendants(graph, root_name)
-
-
-def split_into_branches(graph, min_branch_size=1, max_branches=9999):
-    """
-    Одна ветка = одна мужская фамилия.
-    - Мужские и женские варианты объединяются (normalize_surname).
-    - Замужние женщины с фамилией без отдельной ветки остаются в девичьей ветке.
-    - Если фамилия пустая/неизвестна — берём у отца, иначе у матери.
-    """
-    # 1. Собираем все "сырые" фамилии и их мужские эквиваленты
-    raw_to_male = {}
-    for name in graph:
-        main, dev = _extract_surnames_from_name(name)
-        for s in (main, dev):
-            if s:
-                raw_to_male[s] = normalize_surname(s)
-
-    # 2. Какие мужские фамилии вообще существуют в графе?
-    existing_branches = set(raw_to_male.values())
-
-    def resolve_surname(name, depth=0):
-        if depth > 5:
-            return "Без фамилии"
-        main, dev = _extract_surnames_from_name(name)
-        sex = graph.get(name, {}).get("sex", "")
-
-        # Если у женщины есть девичья фамилия — она приоритетна (кровная ветка)
-        if dev:
-            return normalize_surname(dev)
-
-        # Если фамилия основная известна
-        if main and main != "неизвестно":
-            male_main = normalize_surname(main)
-            # Если это женщина замужем, а мужская фамилия мужа НЕ образует
-            # отдельную ветку — оставляем в девичьей (если она есть)
-            if sex == "F":
-                # ищем супруга и его фамилию
-                spouses = graph.get(name, {}).get("spouses", "неизвестно")
-                if spouses and spouses != "неизвестно":
-                    # девичья уже обработана выше; если её нет — пробуем фамилию отца
-                    father, mother = _find_father_mother(graph, name)
-                    if father:
-                        f_main, _ = _extract_surnames_from_name(father)
-                        if f_main and f_main != "неизвестно":
-                            return normalize_surname(f_main)
-                    if mother:
-                        m_main, m_dev = _extract_surnames_from_name(mother)
-                        ms = m_dev or m_main
-                        if ms and ms != "неизвестно":
-                            return normalize_surname(ms)
-            return male_main
-
-        # Фамилия пустая -> идём к отцу, потом к матери
-        father, mother = _find_father_mother(graph, name)
-        if father:
-            s = resolve_surname(father, depth + 1)
-            if s != "Без фамилии":
-                return s
-        if mother:
-            s = resolve_surname(mother, depth + 1)
-            if s != "Без фамилии":
-                return s
-
-        return "Без фамилии"
-
-    # 3. Распределяем по веткам
-    branches = {}
-    for name in graph:
-        sn = resolve_surname(name)
-        branches.setdefault(sn, set()).add(name)
-
-    return branches
 
 
 def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"):
