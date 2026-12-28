@@ -287,11 +287,16 @@ def _has_spouse(graph, name):
     return bool(_split_val(graph.get(name, {}).get("spouses")))
 
 
+def _birth_year(graph, name):
+    m = re.search(r"\d{4}", graph.get(name, {}).get("birth_date", "") or "")
+    return int(m.group(0)) if m else None
+
+
 # ==================== ПОИСК РОДОНАЧАЛЬНИКОВ ====================
 
 def find_top_ancestors(graph):
     """
-    Возвращает список верхних предков по описанным правилам:
+    Верхние предки:
     1) есть дети, нет родителей, нет супруга;
     2) есть дети, нет родителей, есть супруг (у супруга тоже нет родителей);
     3) если у супруга есть родители — главнее тот, у кого есть родители.
@@ -305,21 +310,14 @@ def find_top_ancestors(graph):
 
         spouses = _split_val(d.get("spouses"))
         if not spouses:
-            # приоритет 1
             top.append((1, name))
             continue
 
-        # есть супруг(и)
         any_spouse_has_parents = any(_has_parents(graph, sp) for sp in spouses if sp in graph)
         if not any_spouse_has_parents:
-            # приоритет 2
             top.append((2, name))
         else:
-            # приоритет 3: супруг имеет родителей — этот человек не корень,
-            # корень будет на стороне супруга (тот, у кого есть родители)
-            # но сам супруг с родителями тоже не корень (у него есть родители),
-            # поэтому поднимаемся до его родителя — он уже будет без родителей выше.
-            # Здесь просто не добавляем.
+            # корень будет на стороне супруга, у которого есть родители (поднимемся выше)
             pass
 
     return top
@@ -348,11 +346,6 @@ def collect_descendants(graph, root):
 
 
 def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=9999):
-    """
-    Ветки по фамилиям. Корень ветки — верхний предок по правилам find_top_ancestors.
-    Фамилия считается отдельной веткой, если встречается >= 5 раз.
-    """
-    # 1. Собираем фамилии и их частоты
     surname_groups = {}
     for name in graph:
         main, dev = _extract_surnames_from_name(name)
@@ -364,16 +357,13 @@ def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=
                 continue
             surname_groups.setdefault(sn, set()).add(name)
 
-    # 2. Верхние предки
     top = find_top_ancestors(graph)
 
-    # 3. Для каждой фамилии выбираем корень
     branches = {}
     for sn, members in surname_groups.items():
         if len(members) < min_branch_size:
-            continue  # фамилия слишком редкая — не отдельная ветка
+            continue
 
-        # кандидаты-корни для этой фамилии: верхние предки, у которых фамилия sn
         roots_for_sn = []
         for pr, rname in top:
             main, dev = _extract_surnames_from_name(rname)
@@ -383,11 +373,11 @@ def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=
         if root_hints and sn in root_hints and root_hints[sn] in graph:
             root = root_hints[sn]
         elif roots_for_sn:
-            # берём наивысший приоритет (1 лучше 2), если несколько — самого раннего по году
-            roots_for_sn.sort(key=lambda x: (x[0], _birth_year(graph, x[1]) is None, _birth_year(graph, x[1]) or 9999))
+            roots_for_sn.sort(
+                key=lambda x: (x[0], _birth_year(graph, x[1]) is None, _birth_year(graph, x[1]) or 9999)
+            )
             root = roots_for_sn[0][1]
         else:
-            # fallback: самый древний носитель фамилии
             cand = [m for m in members if normalize_surname(_extract_surnames_from_name(m)[0]) == sn]
             if not cand:
                 cand = list(members)
