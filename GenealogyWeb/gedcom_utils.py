@@ -39,13 +39,10 @@ def format_date(d):
             d = d[len(k):].strip()
             break
     parts = d.split()
-    # DD MON YYYY
     if len(parts) == 3 and parts[1].upper() in MONTHS:
         return f"{prefix}{int(parts[0])} {MONTHS[parts[1].upper()]} {parts[2]} г."
-    # MON YYYY -> именительный падеж
     if len(parts) == 2 and parts[0].upper() in MONTHS_NOM:
         return f"{prefix}{MONTHS_NOM[parts[0].upper()]} {parts[1]} г."
-    # YYYY
     if len(parts) == 1 and parts[0].isdigit():
         return f"{prefix}{parts[0]} г."
     return prefix + d.lower()
@@ -63,7 +60,6 @@ def split_name(raw):
     s = re.sub(r"\(+", "(", s)
     s = re.sub(r"\)+", ")", s)
     s = s.replace("/", "").strip()
-    # убираем ведущие ? / . / пробелы
     s = re.sub(r"^[\?\.\s]+", "", s).strip()
     if not s or re.fullmatch(r"[\.\?\s]+", s):
         return "неизвестно"
@@ -187,7 +183,6 @@ def validate_graph(graph):
 
 
 def get_surname(name):
-    """Фамилия — последний токен имени (в GEDCOM обычно ФИО или ИОФ)."""
     parts = name.replace("(ID", " (ID").split()
     parts = [p for p in parts if not p.startswith("@") and p not in ("(ID", "ID")]
     if not parts:
@@ -197,10 +192,6 @@ def get_surname(name):
 
 
 def collect_lineage(graph, root_name):
-    """
-    Возвращает множество имён, связанных с root_name по крови/браку
-    (BFS по родителям, детям, супругам).
-    """
     if root_name not in graph:
         return {root_name}
     visited = {root_name}
@@ -220,11 +211,6 @@ def collect_lineage(graph, root_name):
 
 
 def split_into_branches(graph, min_branch_size=5, max_branches=30):
-    """
-    Делит граф на ветки: группирует по фамилии + связности.
-    Возвращает dict: branch_name -> set(имён).
-    """
-    # 1. Группируем по фамилии
     by_surname = {}
     for name in graph:
         sn = get_surname(name)
@@ -232,7 +218,6 @@ def split_into_branches(graph, min_branch_size=5, max_branches=30):
 
     branches = {}
 
-    # 2. Для каждой фамилии — разбиваем на связные компоненты
     for sn, names in by_surname.items():
         unvisited = set(names)
         comp_idx = 1
@@ -243,7 +228,6 @@ def split_into_branches(graph, min_branch_size=5, max_branches=30):
                 comp = {start}
             unvisited -= comp
             if len(comp) >= min_branch_size:
-                # имя ветки: фамилия + диапазон лет
                 years = []
                 for n in comp:
                     m = re.search(r"\d{4}", graph[n].get("birth_date", ""))
@@ -253,16 +237,13 @@ def split_into_branches(graph, min_branch_size=5, max_branches=30):
                     bname = f"{sn} ({min(years)}–{max(years)})"
                 else:
                     bname = f"{sn} (ветка {comp_idx})"
-                # если несколько компонент с одинаковым именем — добавим номер
                 if bname in branches:
                     bname = f"{bname} #{comp_idx}"
                 branches[bname] = comp
                 comp_idx += 1
             else:
-                # мелкие компоненты объединяем в "Прочие"
                 branches.setdefault("Прочие", set()).update(comp)
 
-    # 3. Ограничиваем количество веток: если слишком много — объединяем мелкие в "Прочие"
     if len(branches) > max_branches:
         sorted_b = sorted(branches.items(), key=lambda x: -len(x[1]))
         main = dict(sorted_b[:max_branches - 1])
@@ -277,9 +258,6 @@ def split_into_branches(graph, min_branch_size=5, max_branches=30):
 
 
 def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"):
-    """
-    Собирает текст для одной ветки.
-    """
     places = set()
     years = []
     for name in branch_names:
@@ -327,7 +305,6 @@ def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"
         lines.append(f"- Супруг(а): {d.get('spouses', 'неизвестно')}")
         lines.append(f"- Дети: {d.get('children', 'неизвестно')}")
 
-        # аномалия: год рождения позже детей
         py = re.search(r"\d{4}", d.get("birth_date", "") or "")
         cyears = []
         if d.get("children") and d["children"] != "неизвестно":
