@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки: от древнейшего родоначальника фамилии вниз по семьям (FAM),
-с включением супругов на каждом уровне (как дерево Familio).
+Ветки: от древнейшего родоначальника фамилии вниз по всем детям,
+с включением всех супругов (повторные браки) на каждом уровне.
 """
 import re
 
@@ -130,51 +130,59 @@ def build_graph(people, families):
         n = name_of(pid)
         name_counts[n] = name_counts.get(n, 0) + 1
 
+    pid_to_name = {}
+    for pid in people:
+        n = name_of(pid)
+        if name_counts[n] > 1:
+            n = f"{n} (ID {pid})"
+        pid_to_name[pid] = n
+
+    # Индексы для быстрого поиска:
+    # pid -> set fam_id где он husb/wife
+    pid_to_fams = {}
+    # pid -> set fam_id где он ребёнок (из FAM)
+    pid_to_famc = {}
+    for fid, fam in families.items():
+        for p in fam["husb"] + fam["wife"]:
+            pid_to_fams.setdefault(p, set()).add(fid)
+        for c in fam["chil"]:
+            pid_to_famc.setdefault(c, set()).add(fid)
+
     graph = {}
     people_list = []
-    # обратный индекс: pid -> name
-    pid_to_name = {pid: name_of(pid) for pid in people}
-
     for pid, rec in people.items():
         name = pid_to_name[pid]
-        if name_counts[name] > 1:
-            name = f"{name} (ID {pid})"
-
         b_date = format_date(rec["birt_date"])
         b_place = rec["birt_place"] or "неизвестно"
         d_date = format_date(rec["deat_date"]) if (rec["deat_date"] or rec["deat_place"]) else "неизвестно"
         d_place = rec["deat_place"] or "неизвестно"
 
-        # родители: через FAMC -> fam -> husb/wife
-        parents = []
-        for fid in rec.get("famc", []):
-            fam = families.get(fid)
-            if fam:
-                for p in fam["husb"] + fam["wife"]:
-                    if p in pid_to_name:
-                        parents.append(pid_to_name[p])
+        parents, spouses, children = [], [], []
 
-        # супруги и дети: через FAMS -> fam -> wife/husb и chil
-        spouses, children = [], []
-        for fid in rec.get("fams", []):
+        # родители: объединяем FAMC из INDI + обратный индекс из FAM
+        famc_ids = set(rec.get("famc", [])) | pid_to_famc.get(pid, set())
+        for fid in famc_ids:
             fam = families.get(fid)
-            if fam:
-                for p in fam["husb"] + fam["wife"]:
-                    if p != pid and p in pid_to_name:
-                        spouses.append(pid_to_name[p])
-                for c in fam["chil"]:
-                    if c in pid_to_name:
-                        children.append(pid_to_name[c])
+            if not fam:
+                continue
+            for p in fam["husb"] + fam["wife"]:
+                if p != pid and p in pid_to_name:
+                    parents.append(pid_to_name[p])
 
-        # дополнительно: если GEDCOM записал ребёнка в FAM без FAMC
-        for fid, fam in families.items():
-            if pid in fam["husb"] or pid in fam["wife"]:
-                for c in fam["chil"]:
-                    if c in pid_to_name and pid_to_name[c] not in children:
-                        children.append(pid_to_name[c])
-                for p in fam["husb"] + fam["wife"]:
-                    if p != pid and p in pid_to_name and pid_to_name[p] not in spouses:
-                        spouses.append(pid_to_name[p])
+        # браки: FAMS из INDI + обратный индекс из FAM
+        fams_ids = set(rec.get("fams", [])) | pid_to_fams.get(pid, set())
+        for fid in fams_ids:
+            fam = families.get(fid)
+            if not fam:
+                continue
+            # супруги — все husb/wife кроме самого pid (включая повторные браки)
+            for p in fam["husb"] + fam["wife"]:
+                if p != pid and p in pid_to_name:
+                    spouses.append(pid_to_name[p])
+            # дети — все CHIL из этой семьи
+            for c in fam["chil"]:
+                if c in pid_to_name:
+                    children.append(pid_to_name[c])
 
         parents_str = ", ".join(dict.fromkeys(parents)) or "неизвестно"
         spouses_str = ", ".join(dict.fromkeys(spouses)) or "неизвестно"
@@ -185,8 +193,7 @@ def build_graph(people, families):
             "birth_date": b_date, "birth_place": b_place,
             "death_date": d_date, "death_place": d_place,
             "sex": rec.get("sex", ""),
-            "famc": rec.get("famc", []),
-            "fams": rec.get("fams", []),
+            "pid": pid,
             "raw": (
                 f"👤 {name}. Рождение: {b_date}, Место: {b_place}. "
                 f"Смерть: {d_date}, Место: {d_place}. Родители: {parents_str}. "
@@ -270,24 +277,21 @@ def get_surname(name):
 
 
 def _parent_names(graph, name):
-    d = graph.get(name, {})
-    val = d.get("parents", "неизвестно")
+    val = graph.get(name, {}).get("parents", "неизвестно")
     if not val or val == "неизвестно":
         return []
-    return [x.strip() for x in val.split(",") if x.strip()]
+    return [x.strip() for x in val.split(",")]
 
 
 def _children_names(graph, name):
-    d = graph.get(name, {})
-    val = d.get("children", "неизвестно")
+    val = graph.get(name, {}).get("children", "неизвестно")
     if not val or val == "неизвестно":
         return []
     return [x.strip() for x in val.split(",")]
 
 
 def _spouse_names(graph, name):
-    d = graph.get(name, {})
-    val = d.get("spouses", "неизвестно")
+    val = graph.get(name, {}).get("spouses", "неизвестно")
     if not val or val == "неизвестно":
         return []
     return [x.strip() for x in val.split(",")]
@@ -301,9 +305,6 @@ def _birth_year(graph, name):
 # ==================== ВЕТКИ ====================
 
 def split_into_branches(graph, min_branch_size=1, max_branches=9999):
-    """
-    Ветка = родоначальник + супруги + все нисходящие потомки + супруги на каждом уровне.
-    """
     surname_groups = {}
     for name in graph:
         main, dev = _extract_surnames_from_name(name)
@@ -332,7 +333,7 @@ def split_into_branches(graph, min_branch_size=1, max_branches=9999):
             roots = [m for m in candidates if not _parent_names(graph, m)]
             root = roots[0] if roots else candidates[0]
 
-        # BFS вниз по детям, для каждого кровного узла — добавляем супругов
+        # BFS: на каждом кровном узле добавляем всех супругов и всех детей
         branch = set()
         visited_blood = set()
         queue = [root]
@@ -342,9 +343,13 @@ def split_into_branches(graph, min_branch_size=1, max_branches=9999):
                 continue
             visited_blood.add(node)
             branch.add(node)
+
+            # ВСЕ супруги (включая повторные браки)
             for sp in _spouse_names(graph, node):
                 if sp in graph:
                     branch.add(sp)
+
+            # ВСЕ дети от всех браков
             for ch in _children_names(graph, node):
                 if ch in graph and ch not in visited_blood:
                     queue.append(ch)
@@ -369,6 +374,20 @@ def collect_lineage(graph, root_name):
                 visited.add(ch)
                 queue.append(ch)
     return visited
+
+
+def branch_stats(graph, branch_name, branch_set):
+    all_with_surname = set()
+    for n in graph:
+        main, dev = _extract_surnames_from_name(n)
+        if normalize_surname(main) == branch_name or (dev and normalize_surname(dev) == branch_name):
+            all_with_surname.add(n)
+    missing = all_with_surname - branch_set
+    return {
+        "size": len(branch_set),
+        "with_surname_total": len(all_with_surname),
+        "missing": sorted(missing),
+    }
 
 
 def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"):
