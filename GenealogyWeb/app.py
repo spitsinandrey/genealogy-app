@@ -11,7 +11,7 @@ from gedcom.element.family import FamilyElement
 import base64
 import tempfile
 
-from gedcom_utils import build_graph, validate_graph, split_name, format_date
+from gedcom_utils import build_graph, validate_graph
 
 # --- ДИЗАЙН ---
 st.set_page_config(page_title="Генеалогический помощник", page_icon="🌳", layout="wide")
@@ -40,7 +40,6 @@ def parse_gedcom(uploaded_file):
         individuals = [el for el in root_elements if isinstance(el, IndividualElement)]
         families = [el for el in root_elements if isinstance(el, FamilyElement)]
 
-        # приводим к формату gedcom_utils
         people = {}
         fams = {}
         for person in individuals:
@@ -163,7 +162,7 @@ def generate_docx_report(report_type, data, path_names=None):
     return buffer
 
 
-# --- ЭКСПОРТ ДЛЯ НЕЙРОСЕТИ ---
+# --- ЭКСПОРТ ДЛЯ НЕЙРОСЕТИ (ИСПРАВЛЕННЫЕ ПЕРЕНОСЫ) ---
 def build_ai_context(graph, people_list, source_name="GEDCOM"):
     places = set()
     years = []
@@ -178,21 +177,22 @@ def build_ai_context(graph, people_list, source_name="GEDCOM"):
     year_min = min(years) if years else "?"
     year_max = max(years) if years else "?"
 
-    lines = [
-        "# ГЕНЕАЛОГИЧЕСКАЯ БАЗА ДАННЫХ",
-        f"Источник: {source_name}",
-        f"Персон в базе: {len(graph)}",
-        f"Диапазон лет: {year_min}–{year_max}",
-        "",
-        "## ИНСТРУКЦИЯ ДЛЯ НЕЙРОСЕТИ",
+    lines = []
+    lines.append("# ГЕНЕАЛОГИЧЕСКАЯ БАЗА ДАННЫХ")
+    lines.append(f"Источник: {source_name}")
+    lines.append(f"Персон в базе: {len(graph)}")
+    lines.append(f"Диапазон лет: {year_min}–{year_max}")
+    lines.append("")
+    lines.append("## ИНСТРУКЦИЯ ДЛЯ НЕЙРОСЕТИ")
+    lines.append(
         "Ты — генеалогический ассистент. Используй ТОЛЬКО данные ниже. "
         "Если информации нет — скажи «в данных нет этой информации». "
         "Не выдумывай факты, даты и родственников. "
         "При ответе указывай: имя, годы жизни, место, и как человек связан с другими "
-        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения.",
-        "",
-        "## ГЕОГРАФИЯ (все места из базы)",
-    ]
+        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения."
+    )
+    lines.append("")
+    lines.append("## ГЕОГРАФИЯ (все места из базы)")
     for p in sorted(places):
         lines.append(f"- {p}")
     lines.append("")
@@ -205,17 +205,15 @@ def build_ai_context(graph, people_list, source_name="GEDCOM"):
 
     for name, d in graph.items():
         dup_mark = " ⚠️ ИМЯ ВСТРЕЧАЕТСЯ НЕСКОЛЬКО РАЗ" if name_counts[name] > 1 else ""
-        lines += [
-            f"### {name}{dup_mark}",
-            f"- Рождение: {d.get('birth_date', 'неизвестно')}",
-            f"- Место рождения: {d.get('birth_place', 'неизвестно')}",
-            f"- Смерть: {d.get('death_date', 'неизвестно')}",
-            f"- Место смерти: {d.get('death_place', 'неизвестно')}",
-            f"- Родители: {d.get('parents', 'неизвестно')}",
-            f"- Супруг(а): {d.get('spouses', 'неизвестно')}",
-            f"- Дети: {d.get('children', 'неизвестно')}",
-            "",
-        ]
+        lines.append(f"### {name}{dup_mark}")
+        lines.append(f"- Рождение: {d.get('birth_date', 'неизвестно')}")
+        lines.append(f"- Место рождения: {d.get('birth_place', 'неизвестно')}")
+        lines.append(f"- Смерть: {d.get('death_date', 'неизвестно')}")
+        lines.append(f"- Место смерти: {d.get('death_place', 'неизвестно')}")
+        lines.append(f"- Родители: {d.get('parents', 'неизвестно')}")
+        lines.append(f"- Супруг(а): {d.get('spouses', 'неизвестно')}")
+        lines.append(f"- Дети: {d.get('children', 'неизвестно')}")
+        lines.append("")
 
     lines.append("## СВЯЗИ (граф родства)")
     lines.append("Формат: Персона -> родители | супруги | дети")
@@ -224,13 +222,15 @@ def build_ai_context(graph, people_list, source_name="GEDCOM"):
             f"- {name} -> родители: {d.get('parents','—')}; "
             f"супруги: {d.get('spouses','—')}; дети: {d.get('children','—')}"
         )
-    return "\n".join(lines)
+    lines.append("")
+    return "\r\n".join(lines)  # \r\n — чтобы Windows-Блокнот точно показал переносы
 
 
 def make_docx_from_text(text, title="Генеалогическая база для нейросети"):
     doc = docx.Document()
     doc.add_heading(title, 0)
     for line in text.split("\n"):
+        line = line.rstrip("\r")
         if line.startswith("### "):
             doc.add_heading(line[4:], level=2)
         elif line.startswith("## "):
