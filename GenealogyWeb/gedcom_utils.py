@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся от древнейшего родоначальника каждой фамилии по кровному родству.
+Ветки: от древнейшего родоначальника фамилии вниз по детям,
+с включением супругов на каждом уровне (как дерево Familio).
 """
 import re
 
@@ -187,7 +188,6 @@ def validate_graph(graph):
 # ==================== ФАМИЛИИ ====================
 
 def normalize_surname(s):
-    """Приводит фамилию к мужскому варианту."""
     if not s:
         return ""
     s = s.strip("(),.")
@@ -217,10 +217,6 @@ def normalize_surname(s):
 
 
 def _extract_surnames_from_name(name):
-    """
-    ('Чистякова (Логачева)') -> ('Чистякова', 'Логачева')
-    ('Агафия Ивановна Толокнова') -> ('Толокнова', None)
-    """
     m = re.search(r"\(([^()]+)\)", name)
     devichya = None
     if m:
@@ -253,7 +249,15 @@ def _children_names(graph, name):
     val = d.get("children", "неизвестно")
     if not val or val == "неизвестно":
         return []
-    return [x.strip() for x in val.split(",") if x.strip()]
+    return [x.strip() for x in val.split(",")]
+
+
+def _spouse_names(graph, name):
+    d = graph.get(name, {})
+    val = d.get("spouses", "неизвестно")
+    if not val or val == "неизвестно":
+        return []
+    return [x.strip() for x in val.split(",")]
 
 
 def _birth_year(graph, name):
@@ -261,15 +265,16 @@ def _birth_year(graph, name):
     return int(m.group(0)) if m else None
 
 
-# ==================== КРОВНЫЕ ВЕТКИ ОТ РОДОНАЧАЛЬНИКА ====================
+# ==================== ВЕТКИ КАК В FAMILIO ====================
 
 def split_into_branches(graph, min_branch_size=1, max_branches=9999):
     """
-    1) Для каждой мужской фамилии находим самого древнего представителя (родоначальника).
-    2) От него строим кровных потомков (по детям), даже если у них другая фамилия.
-    3) Если человек — кровный потомок двух родоначальников, он попадает в обе ветки (дублируется).
+    Ветка = родоначальник + все его нисходящие потомки + супруги на каждом уровне.
+    - Родоначальник: самый древний носитель фамилии; если дат нет — тот, у кого нет родителей.
+    - Обход вниз: node -> дети; супруги детей добавляются в ветку, но НЕ разворачиваются.
+    - Человек может попасть в несколько веток, если он потомок разных родоначальников.
     """
-    # 1. Группируем по нормализованной (мужской) фамилии
+    # 1. Группируем по мужской фамилии
     surname_groups = {}
     for name in graph:
         main, dev = _extract_surnames_from_name(name)
@@ -281,10 +286,9 @@ def split_into_branches(graph, min_branch_size=1, max_branches=9999):
                 continue
             surname_groups.setdefault(sn, set()).add(name)
 
-    # 2. Для каждой фамилии ищем родоначальника (самый древний по году рождения)
     branches = {}
     for sn, members in surname_groups.items():
-        # кандидаты — те, у кого фамилия совпадает с sn (мужчина или женщина с девичьей sn)
+        # кандидаты — носители фамилии sn
         candidates = []
         for m in members:
             main, dev = _extract_surnames_from_name(m)
@@ -293,45 +297,55 @@ def split_into_branches(graph, min_branch_size=1, max_branches=9999):
         if not candidates:
             candidates = list(members)
 
-        # самый древний: min по году рождения; если год неизвестен — не выбираем
+        # родоначальник
         with_year = [(m, _birth_year(graph, m)) for m in candidates if _birth_year(graph, m) is not None]
         if with_year:
             root = min(with_year, key=lambda x: x[1])[0]
         else:
-            # нет дат — берём того, у кого нет родителей в графе (верхний)
             roots = [m for m in candidates if not _parent_names(graph, m)]
             root = roots[0] if roots else candidates[0]
 
-        # 3. Строим всех кровных потомков от root
-        descendants = set()
+        # 2. Обход вниз: родоначальник -> дети -> супруги детей -> внуки -> ...
+        branch = set()
+        visited_blood = set()
         queue = [root]
         while queue:
             node = queue.pop(0)
-            if node in descendants:
+            if node in visited_blood:
                 continue
-            descendants.add(node)
-            for child in _children_names(graph, node):
-                if child in graph and child not in descendants:
-                    queue.append(child)
+            visited_blood.add(node)
+            branch.add(node)
 
-        # 4. Добавляем в ветку: родоначальника + всех потомков
-        branches[sn] = descendants
+            # супруги этого узла (на любом уровне)
+            for sp in _spouse_names(graph, node):
+                if sp in graph:
+                    branch.add(sp)
+
+            # дети этого узла -> в очередь (кровные)
+            for ch in _children_names(graph, node):
+                if ch in graph and ch not in visited_blood:
+                    queue.append(ch)
+
+        branches[sn] = branch
 
     return branches
 
 
 def collect_lineage(graph, root_name):
-    """Совместимость со старым именем."""
+    """Совместимость: нисходящие + супруги."""
     if root_name not in graph:
         return {root_name}
     visited = {root_name}
     queue = [root_name]
     while queue:
         node = queue.pop(0)
-        for child in _children_names(graph, node):
-            if child in graph and child not in visited:
-                visited.add(child)
-                queue.append(child)
+        for sp in _spouse_names(graph, node):
+            if sp in graph:
+                visited.add(sp)
+        for ch in _children_names(graph, node):
+            if ch in graph and ch not in visited:
+                visited.add(ch)
+                queue.append(ch)
     return visited
 
 
