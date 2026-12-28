@@ -44,7 +44,7 @@ def format_date(d):
         return f"{prefix}{MONTHS[parts[0].upper()]} {parts[1]} г."
     # YYYY
     if len(parts) == 1 and parts[0].isdigit():
-        return f"{prefix}{parts[0]} г." if not prefix else f"{prefix}{parts[0]} г."
+        return f"{prefix}{parts[0]} г."
     return prefix + d.lower()
 
 
@@ -57,11 +57,9 @@ def split_name(raw):
         if rest:
             name = f"{name} ({rest})"
         s = name
-    # чистка вложенных скобок и слэшей
     s = re.sub(r"\(+", "(", s)
     s = re.sub(r"\)+", ")", s)
     s = s.replace("/", "").strip()
-    # заглушки
     if re.fullmatch(r"[\.\?\s]+", s) or s in ("", "?"):
         return "неизвестно"
     return s
@@ -113,20 +111,20 @@ def parse_gedcom(path):
 
 
 def build_graph(people, families):
-    """Возвращает graph: name -> dict, как ожидает app.py, и список people_list."""
+    """Возвращает (people_list, graph), как ожидает app.py."""
     def name_of(pid):
         rec = people.get(pid)
         if not rec or not rec["names"]:
             return "неизвестный"
         return split_name(rec["names"][0])
 
-    graph = {}
-    people_list = []
     name_counts = {}
     for pid in people:
         n = name_of(pid)
         name_counts[n] = name_counts.get(n, 0) + 1
 
+    graph = {}
+    people_list = []
     for pid, rec in people.items():
         name = name_of(pid)
         if name_counts[name] > 1:
@@ -153,9 +151,11 @@ def build_graph(people, families):
             "parents": parents_str, "children": children_str, "spouses": spouses_str,
             "birth_date": b_date, "birth_place": b_place,
             "death_date": d_date, "death_place": d_place,
-            "raw": f"👤 {name}. Рождение: {b_date}, Место: {b_place}. "
-                   f"Смерть: {d_date}, Место: {d_place}. Родители: {parents_str}. "
-                   f"Супруги: {spouses_str}. Дети: {children_str}."
+            "raw": (
+                f"👤 {name}. Рождение: {b_date}, Место: {b_place}. "
+                f"Смерть: {d_date}, Место: {d_place}. Родители: {parents_str}. "
+                f"Супруги: {spouses_str}. Дети: {children_str}."
+            )
         }
         people_list.append(graph[name]["raw"])
 
@@ -165,6 +165,7 @@ def build_graph(people, families):
 def validate_graph(graph):
     """Ищет аномалии: ребёнок родился раньше родителя / разница < 12 лет."""
     warnings = []
+
     def year(s):
         m = re.search(r"\d{4}", s or "")
         return int(m.group(0)) if m else None
