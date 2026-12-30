@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся по прямым предкам главной персоны (мама/папа → их родители → ...).
+Ветки строятся по ВСЕМ прямым предкам главной персоны:
+для каждого предка поднимаемся до верхнего по линии, определяем фамилию
+(если у верхнего фамилия «неизвестно» — берём у потомка ниже), затем
+строим ветку вниз (дети + супруги на каждом уровне).
 """
 import re
 
@@ -245,7 +248,6 @@ def normalize_surname(s):
 
 
 def surname_stem(s):
-    """Основа фамилии для объединения вариантов: Годунов/Годун, Прокопов/Прокофьев и т.п."""
     sn = normalize_surname(s)
     if not sn:
         return ""
@@ -253,7 +255,6 @@ def surname_stem(s):
         if sn.endswith(suf) and len(sn) > len(suf) + 2:
             sn = sn[:-len(suf)]
             break
-    # простые чередования
     sn = sn.replace("ф", "п").replace("в", "б")
     return sn
 
@@ -306,13 +307,12 @@ def _birth_year(graph, name):
 
 def collect_direct_ancestors(graph, main_person):
     """
-    Все прямые предки выбранной персоны (родители, их родители, ...).
-    Не пропускает через заглушки: идёт по parents насколько возможно.
+    Все прямые предки выбранной персоны + словарь: предок -> ребёнок,
+    через которого мы к нему пришли (потомок ниже по линии).
     """
     if main_person not in graph:
         return [], {}
     ancestors = []
-    # для каждого предка храним ближайшего потомка по линии (от кого пришли)
     source_child = {}
     visited = set()
     queue = [main_person]
@@ -327,72 +327,63 @@ def collect_direct_ancestors(graph, main_person):
     return ancestors, source_child
 
 
-def _inherit_surname_down(graph, name, source_child):
+def _surname_or_inherit(graph, name, source_child):
     """
-    Если у предка фамилия не известна, берём фамилию у потомка ниже по линии.
+    Фамилия предка. Если у него фамилия неизвестна — берём фамилию
+    у потомка ниже по линии (source_child), поднимаясь дальше при заглушках.
     """
+    main, dev = _extract_surnames_from_name(name)
+    sn = normalize_surname(dev or main)
+    if sn and not _is_stub_name(name):
+        return sn
+
     cur = name
     seen = set()
     while cur in source_child and cur not in seen:
         seen.add(cur)
         nxt = source_child[cur]
-        main, dev = _extract_surnames_from_name(nxt)
-        sn = normalize_surname(dev or main)
-        if sn and not _is_stub_name(nxt):
-            return sn
+        nmain, ndev = _extract_surnames_from_name(nxt)
+        nsn = normalize_surname(ndev or nmain)
+        if nsn and not _is_stub_name(nxt):
+            return nsn
         cur = nxt
     return ""
 
 
-def _resolve_root_surname(graph, root, source_child):
-    main, dev = _extract_surnames_from_name(root)
-    sn = normalize_surname(dev or main)
-    if sn and not _is_stub_name(root):
-        return sn
-    # фамилия у потомка ниже
-    sn_down = _inherit_surname_down(graph, root, source_child)
-    if sn_down:
-        return sn_down
-    # фамилия у детей
-    for ch in _split_val(graph.get(root, {}).get("children")):
-        if ch in graph:
-            cmain, cdev = _extract_surnames_from_name(ch)
-            csn = normalize_surname(cdev or cmain)
-            if csn and not _is_stub_name(ch):
-                return csn
-    return ""
+def _top_of_line(graph, start):
+    """Поднимается от start до самого верхнего предка по parents."""
+    cur = start
+    visited = set()
+    while True:
+        if cur in visited:
+            break
+        visited.add(cur)
+        parents = _split_val(graph.get(cur, {}).get("parents"))
+        if not parents:
+            break
+        cur = parents[0]
+    return cur
 
 
 def find_lineage_roots(graph, main_person):
     """
-    Возвращает список корней (верхних предков по прямой линии) с их фамилиями.
-    Идём вверх по каждой линии до упора; если у узла нет фамилии — берём у потомка.
-    Если супруг предка имеет родителей — главнее сторона супруга (поднимаемся к нему).
+    Для каждого прямого предка main_person поднимаемся до верхнего по линии.
+    Возвращает список пар (верхний_предок, фамилия_ветки).
+    Линии не теряем: если у верхнего фамилия неизвестна — берём фамилию потомка ниже.
     """
     ancestors, source_child = collect_direct_ancestors(graph, main_person)
-    ancestor_set = set(ancestors)
 
-    roots = []
+    roots = {}
     for a in ancestors:
-        if _has_parents(graph, a):
-            continue
-        if not _has_children(graph, a):
-            continue
-
-        # если супруг имеет родителей — этот узел не корень, корень на стороне супруга
-        spouses = _split_val(graph.get(a, {}).get("spouses"))
-        if spouses:
-            spouse_with_parents = [sp for sp in spouses if sp in graph and _has_parents(graph, sp)]
-            if spouse_with_parents:
-                continue
-
-        sn = _resolve_root_surname(graph, a, source_child)
+        top = _top_of_line(graph, a)
+        sn = _surname_or_inherit(graph, top, source_child)
         if not sn:
-            continue
+            # попробуем фамилию самого a (вдруг верх — заглушка, а a с фамилией)
+            sn = _surname_or_inherit(graph, a, source_child)
+        if sn:
+            roots.setdefault(top, sn)
 
-        roots.append((a, sn))
-
-    return roots
+    return list(roots.items())
 
 
 # ==================== ВЕТКИ ====================
@@ -421,32 +412,26 @@ def collect_descendants(graph, root):
 def split_into_branches(graph, main_person=None, min_branch_size=1, max_branches=9999):
     """
     Ветки — от прямых предков main_person.
-    Прямые ветки не отбрасываются по порогу (порог min_branch_size применяется только к объединению).
-    Объединение фамилий-вариантов по основе.
+    Все прямые фамилии включаются; варианты фамилий объединяются по основе.
     """
     if main_person is None:
         main_person = next(iter(graph.keys()))
 
-    roots = find_lineage_roots(graph, main_person)
+    lineage = find_lineage_roots(graph, main_person)
 
     branches = {}
     stem_to_branch = {}
 
-    for root, sn in roots:
+    for root, sn in lineage:
         branch = collect_descendants(graph, root)
         stem = surname_stem(sn)
 
         if stem in stem_to_branch:
-            # объединяем в одну ветку (дубликаты людей допускаются)
-            bname = stem_to_branch[stem]
-            branches[bname] |= branch
+            branches[stem_to_branch[stem]] |= branch
         else:
-            bname = sn
-            stem_to_branch[stem] = bname
-            branches[bname] = branch
+            stem_to_branch[stem] = sn
+            branches[sn] = branch
 
-    # применяем порог только к фамилиям, не являющимся прямыми предками
-    # (прямые фамилии уже в branches и не удаляются)
     return branches
 
 
