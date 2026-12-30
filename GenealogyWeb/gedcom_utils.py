@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — парсер GEDCOM и разбиение на ветки по прямым предкам.
-Название ветки — только реальная фамилия (не имя и не заглушка).
+Ветка = первый предок фамилии + его КРОВНЫЕ потомки + супруги этих потомков.
 """
 import re
 
@@ -17,7 +17,7 @@ MONTHS_NOM = {
 }
 PREFIXES = {"ABT": "около", "BEF": "до", "AFT": "после", "EST": "примерно", "CAL": "примерно"}
 
-# Словарь частых имён, которые не должны становиться фамилией ветки
+# Частые имена, которые не должны становиться фамилией ветки
 COMMON_NAMES = {
     "федор", "фёдор", "ефим", "трофим", "николай", "никита", "никит", "абрам",
     "арсентий", "арсений", "иван", "петр", "пётр", "алексей", "александр",
@@ -35,7 +35,7 @@ COMMON_NAMES = {
 
 FAMILY_SUFFIXES = (
     "ов", "ев", "ёв", "ин", "ын", "ский", "цкий", "ая", "ой", "ко", "ук", "юк",
-    "ич", "ян", "дзе", "швили", "чук", "енко", "инко", "ко", "ых", "их",
+    "ич", "ян", "дзе", "швили", "чук", "енко", "инко", "ых", "их",
 )
 
 
@@ -266,6 +266,8 @@ def normalize_surname(s):
 
 
 def surname_stem(s):
+    """Объединяем только мягкие варианты: Спицын/Спицин, Годунов/Годун.
+    Не склеиваем Белов/Белых."""
     sn = normalize_surname(s)
     if not sn:
         return ""
@@ -273,12 +275,11 @@ def surname_stem(s):
         if sn.endswith(suf) and len(sn) > len(suf) + 2:
             sn = sn[:-len(suf)]
             break
-    sn = sn.replace("ф", "п").replace("в", "б")
+    sn = sn.replace("цын", "цин")
     return sn
 
 
 def _extract_surnames_from_name(name):
-    """Возвращает (основная, девичья) как строки (не нормализованные)."""
     devichya = None
     m = re.search(r"\(([^()]+)\)", name)
     if m:
@@ -294,7 +295,6 @@ def _extract_surnames_from_name(name):
 
 
 def _looks_like_surname(token):
-    """Эвристика: похоже ли слово на фамилию, а не на имя/заглушку."""
     if not token:
         return False
     low = token.lower().strip("(),.")
@@ -360,12 +360,6 @@ def collect_direct_ancestors(graph, main_person):
 
 
 def _surname_candidate(graph, name, source_child):
-    """
-    Возвращает реальную фамилию для предка:
-    - если у него есть фамилия (девичья или основная) и она похожа на фамилию — берём;
-    - иначе идём вниз по линии (source_child), пока не найдём фамилию;
-    - если вниз не нашли — пробуем детей этого предка.
-    """
     main, dev = _extract_surnames_from_name(name)
     for s in (dev, main):
         if s and _looks_like_surname(s):
@@ -421,6 +415,10 @@ def find_lineage_roots(graph, main_person):
 # ==================== ВЕТКИ ====================
 
 def collect_descendants(graph, root):
+    """
+    Ветка = root + кровные потомки (только если ребёнок действительно от текущего узла
+    или его супруга) + супруги этих потомков (без их родителей и чужих детей).
+    """
     branch = set()
     visited = set()
     queue = [root]
@@ -431,12 +429,19 @@ def collect_descendants(graph, root):
         visited.add(node)
         branch.add(node)
 
-        for sp in _split_val(graph.get(node, {}).get("spouses")):
+        spouses = _split_val(graph.get(node, {}).get("spouses"))
+        for sp in spouses:
             if sp in graph:
                 branch.add(sp)
 
+        allowed_parents = {node} | set(spouses)
+
         for ch in _split_val(graph.get(node, {}).get("children")):
-            if ch in graph and ch not in visited:
+            if ch not in graph or ch in visited:
+                continue
+            ch_parents = set(_split_val(graph[ch].get("parents")))
+            # если у ребёнка нет родителей в графе — считаем кровным по умолчанию
+            if not ch_parents or (ch_parents & allowed_parents):
                 queue.append(ch)
     return branch
 
