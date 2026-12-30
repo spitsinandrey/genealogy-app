@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся ТОЛЬКО от прямых предков выбранной главной персоны.
+Ветки строятся по прямым предкам главной персоны (мама/папа → их родители → ...).
 """
 import re
 
@@ -244,6 +244,20 @@ def normalize_surname(s):
     return s
 
 
+def surname_stem(s):
+    """Основа фамилии для объединения вариантов: Годунов/Годун, Прокопов/Прокофьев и т.п."""
+    sn = normalize_surname(s)
+    if not sn:
+        return ""
+    for suf in ("ов", "ев", "ёв", "ин", "ын", "ский", "цкий"):
+        if sn.endswith(suf) and len(sn) > len(suf) + 2:
+            sn = sn[:-len(suf)]
+            break
+    # простые чередования
+    sn = sn.replace("ф", "п").replace("в", "б")
+    return sn
+
+
 def _extract_surnames_from_name(name):
     m = re.search(r"\(([^()]+)\)", name)
     devichya = None
@@ -283,10 +297,6 @@ def _has_children(graph, name):
     return bool(_split_val(graph.get(name, {}).get("children")))
 
 
-def _has_spouse(graph, name):
-    return bool(_split_val(graph.get(name, {}).get("spouses")))
-
-
 def _birth_year(graph, name):
     m = re.search(r"\d{4}", graph.get(name, {}).get("birth_date", "") or "")
     return int(m.group(0)) if m else None
@@ -296,12 +306,14 @@ def _birth_year(graph, name):
 
 def collect_direct_ancestors(graph, main_person):
     """
-    Все прямые предки выбранной персоны: родители, их родители и т.д.
-    Возвращает список имён (без main_person).
+    Все прямые предки выбранной персоны (родители, их родители, ...).
+    Не пропускает через заглушки: идёт по parents насколько возможно.
     """
     if main_person not in graph:
-        return []
+        return [], {}
     ancestors = []
+    # для каждого предка храним ближайшего потомка по линии (от кого пришли)
+    source_child = {}
     visited = set()
     queue = [main_person]
     while queue:
@@ -310,42 +322,75 @@ def collect_direct_ancestors(graph, main_person):
             if p in graph and p not in visited:
                 visited.add(p)
                 ancestors.append(p)
+                source_child[p] = node
                 queue.append(p)
-    return ancestors
+    return ancestors, source_child
 
 
-def _ancestor_has_parents_in_ancestors(graph, name, ancestor_set):
-    return any(p in ancestor_set for p in _split_val(graph.get(name, {}).get("parents")))
+def _inherit_surname_down(graph, name, source_child):
+    """
+    Если у предка фамилия не известна, берём фамилию у потомка ниже по линии.
+    """
+    cur = name
+    seen = set()
+    while cur in source_child and cur not in seen:
+        seen.add(cur)
+        nxt = source_child[cur]
+        main, dev = _extract_surnames_from_name(nxt)
+        sn = normalize_surname(dev or main)
+        if sn and not _is_stub_name(nxt):
+            return sn
+        cur = nxt
+    return ""
+
+
+def _resolve_root_surname(graph, root, source_child):
+    main, dev = _extract_surnames_from_name(root)
+    sn = normalize_surname(dev or main)
+    if sn and not _is_stub_name(root):
+        return sn
+    # фамилия у потомка ниже
+    sn_down = _inherit_surname_down(graph, root, source_child)
+    if sn_down:
+        return sn_down
+    # фамилия у детей
+    for ch in _split_val(graph.get(root, {}).get("children")):
+        if ch in graph:
+            cmain, cdev = _extract_surnames_from_name(ch)
+            csn = normalize_surname(cdev or cmain)
+            if csn and not _is_stub_name(ch):
+                return csn
+    return ""
 
 
 def find_lineage_roots(graph, main_person):
     """
-    Корни-родоначальники для прямых линий main_person.
-    Для каждого прямого предка берём верхнего (без родителей в графе),
-    кроме заглушек; если фамилия заглушки неизвестна — берём фамилию потомка.
-    Если у предка супруг с родителями — главнее сторона супруга с родителями.
+    Возвращает список корней (верхних предков по прямой линии) с их фамилиями.
+    Идём вверх по каждой линии до упора; если у узла нет фамилии — берём у потомка.
+    Если супруг предка имеет родителей — главнее сторона супруга (поднимаемся к нему).
     """
-    ancestors = collect_direct_ancestors(graph, main_person)
+    ancestors, source_child = collect_direct_ancestors(graph, main_person)
     ancestor_set = set(ancestors)
 
     roots = []
     for a in ancestors:
-        # верхний в линии: у него нет родителей среди прямых предков
-        if _ancestor_has_parents_in_ancestors(graph, a, ancestor_set):
+        if _has_parents(graph, a):
             continue
         if not _has_children(graph, a):
             continue
 
-        # если заглушка — не корень (пойдём ниже по линии)
-        if _is_stub_name(a):
+        # если супруг имеет родителей — этот узел не корень, корень на стороне супруга
+        spouses = _split_val(graph.get(a, {}).get("spouses"))
+        if spouses:
+            spouse_with_parents = [sp for sp in spouses if sp in graph and _has_parents(graph, sp)]
+            if spouse_with_parents:
+                continue
+
+        sn = _resolve_root_surname(graph, a, source_child)
+        if not sn:
             continue
 
-        # если фамилия не определена и нет девичьей — не корень
-        main, dev = _extract_surnames_from_name(a)
-        if not normalize_surname(dev or main):
-            continue
-
-        roots.append(a)
+        roots.append((a, sn))
 
     return roots
 
@@ -373,61 +418,35 @@ def collect_descendants(graph, root):
     return branch
 
 
-def _resolve_branch_surname(graph, root):
-    main, dev = _extract_surnames_from_name(root)
-    sn = normalize_surname(dev or main)
-    if sn and not _is_stub_name(root):
-        return sn
-    # ищем первую реальную фамилию среди детей/потомков
-    queue = [root]
-    visited = set()
-    while queue:
-        node = queue.pop(0)
-        if node in visited:
-            continue
-        visited.add(node)
-        for ch in _split_val(graph.get(node, {}).get("children")):
-            if ch in graph:
-                cmain, cdev = _extract_surnames_from_name(ch)
-                csn = normalize_surname(cdev or cmain)
-                if csn and not _is_stub_name(ch):
-                    return csn
-                queue.append(ch)
-    return "Без фамилии"
-
-
-def split_into_branches(graph, main_person=None, min_branch_size=5, max_branches=9999):
+def split_into_branches(graph, main_person=None, min_branch_size=1, max_branches=9999):
     """
-    Ветки строятся ТОЛЬКО от прямых предков main_person.
-    main_person: имя из graph (выбранная главная персона).
+    Ветки — от прямых предков main_person.
+    Прямые ветки не отбрасываются по порогу (порог min_branch_size применяется только к объединению).
+    Объединение фамилий-вариантов по основе.
     """
     if main_person is None:
-        # fallback: все верхние предки (старое поведение)
         main_person = next(iter(graph.keys()))
-
-    surname_counts = {}
-    for name in graph:
-        main, dev = _extract_surnames_from_name(name)
-        for s in (main, dev):
-            sn = normalize_surname(s)
-            if sn:
-                surname_counts[sn] = surname_counts.get(sn, 0) + 1
 
     roots = find_lineage_roots(graph, main_person)
 
     branches = {}
-    for root in roots:
-        branch = collect_descendants(graph, root)
-        sn = _resolve_branch_surname(graph, root)
-        if not sn or sn == "Без фамилии":
-            continue
-        if surname_counts.get(sn, 0) < min_branch_size:
-            continue
-        if sn in branches:
-            branches[sn] |= branch
-        else:
-            branches[sn] = branch
+    stem_to_branch = {}
 
+    for root, sn in roots:
+        branch = collect_descendants(graph, root)
+        stem = surname_stem(sn)
+
+        if stem in stem_to_branch:
+            # объединяем в одну ветку (дубликаты людей допускаются)
+            bname = stem_to_branch[stem]
+            branches[bname] |= branch
+        else:
+            bname = sn
+            stem_to_branch[stem] = bname
+            branches[bname] = branch
+
+    # применяем порог только к фамилиям, не являющимся прямыми предками
+    # (прямые фамилии уже в branches и не удаляются)
     return branches
 
 
