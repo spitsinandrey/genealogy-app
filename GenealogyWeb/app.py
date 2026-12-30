@@ -14,7 +14,7 @@ import zipfile
 
 from gedcom_utils import (
     build_graph, validate_graph, split_into_branches,
-    build_branch_context, collect_lineage
+    build_branch_context, collect_lineage, find_lineage_roots
 )
 
 # --- ДИЗАЙН ---
@@ -52,7 +52,7 @@ def parse_gedcom(uploaded_file):
             name_str = " ".join([str(i) for i in name if i]) if isinstance(name, tuple) else str(name)
             rec = {"names": [name_str], "birt_date": "", "birt_place": "",
                    "deat_date": "", "deat_place": "", "sex": "",
-                   "famc": [], "fams": []}
+                   "famc": [], "fams": [], "occu": "", "educ": "", "reli": ""}
             for child in person.get_child_elements():
                 if child.get_tag() == "BIRT":
                     for sub in child.get_child_elements():
@@ -68,6 +68,12 @@ def parse_gedcom(uploaded_file):
                     rec["famc"].append(child.get_value())
                 if child.get_tag() == "FAMS":
                     rec["fams"].append(child.get_value())
+                if child.get_tag() == "OCCU":
+                    rec["occu"] = child.get_value()
+                if child.get_tag() == "EDUC":
+                    rec["educ"] = child.get_value()
+                if child.get_tag() == "RELI":
+                    rec["reli"] = child.get_value()
             people[pid] = rec
 
         for fam in families:
@@ -79,7 +85,8 @@ def parse_gedcom(uploaded_file):
                 if child.get_tag() == "CHIL": rec["chil"].append(child.get_value())
             fams[fid] = rec
 
-        return build_graph(people, fams)
+        people_list, graph = build_graph(people, fams)
+        return people_list, graph, people, fams
     finally:
         try:
             os.remove(temp_path)
@@ -231,22 +238,26 @@ def render_project_tab(tab_key, uploaded_file):
     if uploaded_file is not None:
         if st.session_state.get(f"file_{tab_key}") != uploaded_file.name:
             with st.spinner("Обрабатываю..."):
-                people, graph = parse_gedcom(uploaded_file)
+                people, graph, raw_people, raw_fams = parse_gedcom(uploaded_file)
                 st.session_state[f"people_{tab_key}"] = people
                 st.session_state[f"graph_{tab_key}"] = graph
+                st.session_state[f"raw_people_{tab_key}"] = raw_people
+                st.session_state[f"raw_fams_{tab_key}"] = raw_fams
                 st.session_state[f"file_{tab_key}"] = uploaded_file.name
-                # сбрасываем старые ветки и главную персону при новом файле
                 st.session_state.pop(f"branches_{tab_key}", None)
                 st.session_state.pop(f"main_person_{tab_key}", None)
+                st.session_state.pop(f"branch_roots_{tab_key}", None)
 
     if f"graph_{tab_key}" not in st.session_state:
         return
 
     graph = st.session_state[f"graph_{tab_key}"]
     people = st.session_state[f"people_{tab_key}"]
+    raw_people = st.session_state.get(f"raw_people_{tab_key}")
+    raw_fams = st.session_state.get(f"raw_fams_{tab_key}")
     st.success(f"Дерево загружено! Найдено: {len(people)}")
 
-    warnings = validate_graph(graph)
+    warnings = validate_graph(graph, raw_people, raw_fams)
     if warnings:
         with st.expander(f"⚠️ Найдено аномалий: {len(warnings)}"):
             for w in warnings[:50]:
@@ -335,7 +346,7 @@ def render_project_tab(tab_key, uploaded_file):
                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                            key=f"dl_ai_docx_{tab_key}")
 
-    # 5. Экспорт по веткам — ТОЛЬКО от прямых предков главной персоны
+    # 5. Экспорт по веткам
     st.markdown("---")
     st.markdown("### 🌿 Экспорт по веткам (по прямым предкам главной персоны)")
     st.caption("Выберите главную персону — ветки строятся только от её прямых предков "
@@ -350,11 +361,22 @@ def render_project_tab(tab_key, uploaded_file):
     if st.button("Разбить на ветки", key=f"btn_branches_{tab_key}"):
         with st.spinner("Строю ветки по прямым предкам..."):
             branches = split_into_branches(graph, main_person=main_person)
+            # Сохраняем корни для каждой фамилии, чтобы передать в build_branch_context
+            lineage = find_lineage_roots(graph, main_person)
+            branch_roots = {}
+            for root, sn in lineage:
+                if sn in branches:
+                    # берём корень, соответствующий этой фамилии
+                    if sn not in branch_roots:
+                        branch_roots[sn] = root
             st.session_state[f"branches_{tab_key}"] = branches
+            st.session_state[f"branch_roots_{tab_key}"] = branch_roots
             st.session_state[f"main_person_{tab_key}"] = main_person
             st.success(f"Получено веток: {len(branches)}")
 
     branches = st.session_state.get(f"branches_{tab_key}")
+    branch_roots = st.session_state.get(f"branch_roots_{tab_key}", {})
+
     if branches:
         st.markdown("**Список веток:**")
         for bname, comp in sorted(branches.items(), key=lambda x: -len(x[1])):
@@ -364,9 +386,11 @@ def render_project_tab(tab_key, uploaded_file):
             zip_buf = BytesIO()
             with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 for bname, comp in branches.items():
+                    root = branch_roots.get(bname)
                     text = build_branch_context(
                         graph, comp, bname,
-                        source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM")
+                        source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM"),
+                        root=root
                     )
                     zf.writestr(f"{safe_filename(bname)}.txt", text.encode("utf-8"))
             zip_buf.seek(0)
@@ -381,9 +405,11 @@ def render_project_tab(tab_key, uploaded_file):
         st.markdown("**Скачать одну ветку:**")
         sel_branch = st.selectbox("Выберите ветку:", list(branches.keys()), key=f"sel_branch_{tab_key}")
         if st.button("Собрать файл ветки", key=f"btn_branch_one_{tab_key}"):
+            root = branch_roots.get(sel_branch)
             text = build_branch_context(
                 graph, branches[sel_branch], sel_branch,
-                source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM")
+                source_name=st.session_state.get(f"file_{tab_key}", "GEDCOM"),
+                root=root
             )
             st.download_button(
                 "📥 Скачать .txt этой ветки",
