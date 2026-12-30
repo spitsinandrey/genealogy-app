@@ -2,6 +2,8 @@
 """
 gedcom_utils.py — парсер GEDCOM и разбиение на ветки по прямым предкам.
 Ветка = первый предок фамилии + его КРОВНЫЕ потомки + супруги этих потомков.
+Плюс: коды d'Aboville, проверка односторонних связей FAMC/CHIL,
+поля OCCU/EDUC/RELI.
 """
 import re
 
@@ -17,7 +19,6 @@ MONTHS_NOM = {
 }
 PREFIXES = {"ABT": "около", "BEF": "до", "AFT": "после", "EST": "примерно", "CAL": "примерно"}
 
-# Частые имена, которые не должны становиться фамилией ветки
 COMMON_NAMES = {
     "федор", "фёдор", "ефим", "трофим", "николай", "никита", "никит", "абрам",
     "арсентий", "арсений", "иван", "петр", "пётр", "алексей", "александр",
@@ -104,7 +105,8 @@ def parse_gedcom(path):
                 if cur_type == "INDI":
                     cur = people.setdefault(rid, {"names": [], "birt_date": "", "birt_place": "",
                                                   "deat_date": "", "deat_place": "", "sex": "",
-                                                  "famc": [], "fams": []})
+                                                  "famc": [], "fams": [], "occu": "", "educ": "",
+                                                  "reli": ""})
                 elif cur_type == "FAM":
                     cur = families.setdefault(rid, {"husb": [], "wife": [], "chil": []})
                 else:
@@ -118,7 +120,8 @@ def parse_gedcom(path):
         tm = re.match(r"^(\w+)\s*(.*)$", rest)
         tag, value = tm.group(1), tm.group(2).strip()
         if level == 1:
-            ctx = tag if tag in ("NAME", "BIRT", "DEAT", "SEX", "HUSB", "WIFE", "CHIL", "FAMC", "FAMS") else None
+            ctx = tag if tag in ("NAME", "BIRT", "DEAT", "SEX", "HUSB", "WIFE", "CHIL",
+                                 "FAMC", "FAMS", "OCCU", "EDUC", "RELI") else None
             if cur_type == "INDI" and tag == "NAME" and value:
                 cur["names"].append(value)
             elif cur_type == "INDI" and tag == "SEX":
@@ -127,6 +130,12 @@ def parse_gedcom(path):
                 cur["famc"].append(value)
             elif cur_type == "INDI" and tag == "FAMS":
                 cur["fams"].append(value)
+            elif cur_type == "INDI" and tag == "OCCU":
+                cur["occu"] = value
+            elif cur_type == "INDI" and tag == "EDUC":
+                cur["educ"] = value
+            elif cur_type == "INDI" and tag == "RELI":
+                cur["reli"] = value
             elif cur_type == "FAM" and tag in ("HUSB", "WIFE", "CHIL") and value:
                 cur[tag.lower()].append(value)
         elif level == 2 and cur_type == "INDI" and ctx in ("BIRT", "DEAT"):
@@ -203,6 +212,9 @@ def build_graph(people, families):
             "birth_date": b_date, "birth_place": b_place,
             "death_date": d_date, "death_place": d_place,
             "sex": rec.get("sex", ""),
+            "occu": rec.get("occu", ""),
+            "educ": rec.get("educ", ""),
+            "reli": rec.get("reli", ""),
             "pid": pid,
         }
         people_list.append(
@@ -214,7 +226,10 @@ def build_graph(people, families):
     return people_list, graph
 
 
-def validate_graph(graph):
+def validate_graph(graph, people=None, families=None):
+    """
+    Аномалии дат + односторонние связи FAMC/CHIL (если переданы people/families).
+    """
     warnings = []
 
     def year(s):
@@ -231,6 +246,33 @@ def validate_graph(graph):
             cy = year(graph[child].get("birth_date"))
             if cy and (cy < py or cy - py < 12):
                 warnings.append(f"⚠️ {name} ({py}) и ребёнок {child} ({cy}): разница {cy - py} лет")
+
+    # Проверка односторонних связей FAMC/CHIL, если переданы people/families
+    if people and families:
+        def name_of(pid):
+            rec = people.get(pid)
+            if not rec or not rec["names"]:
+                return "неизвестный"
+            return split_name(rec["names"][0])
+
+        # FAMC у ребёнка, но CHIL в семье отсутствует
+        for pid, rec in people.items():
+            for fid in rec.get("famc", []):
+                fam = families.get(fid)
+                if fam and pid not in fam["chil"]:
+                    warnings.append(
+                        f"⚠️ FAMC/CHIL: у {name_of(pid)} указана семья {fid}, "
+                        f"но в семье нет CHIL для него"
+                    )
+        # CHIL в семье, но FAMC у ребёнка отсутствует
+        for fid, fam in families.items():
+            for cid in fam["chil"]:
+                rec = people.get(cid)
+                if rec is not None and fid not in rec.get("famc", []):
+                    warnings.append(
+                        f"⚠️ FAMC/CHIL: {name_of(cid)} числится CHIL в семье {fid}, "
+                        f"но у него нет FAMC {fid}"
+                    )
     return warnings
 
 
@@ -266,8 +308,6 @@ def normalize_surname(s):
 
 
 def surname_stem(s):
-    """Объединяем только мягкие варианты: Спицын/Спицин, Годунов/Годун.
-    Не склеиваем Белов/Белых."""
     sn = normalize_surname(s)
     if not sn:
         return ""
@@ -415,10 +455,6 @@ def find_lineage_roots(graph, main_person):
 # ==================== ВЕТКИ ====================
 
 def collect_descendants(graph, root):
-    """
-    Ветка = root + кровные потомки (только если ребёнок действительно от текущего узла
-    или его супруга) + супруги этих потомков (без их родителей и чужих детей).
-    """
     branch = set()
     visited = set()
     queue = [root]
@@ -440,10 +476,51 @@ def collect_descendants(graph, root):
             if ch not in graph or ch in visited:
                 continue
             ch_parents = set(_split_val(graph[ch].get("parents")))
-            # если у ребёнка нет родителей в графе — считаем кровным по умолчанию
             if not ch_parents or (ch_parents & allowed_parents):
                 queue.append(ch)
     return branch
+
+
+def assign_daboville(graph, root):
+    """
+    Присваивает коды d'Aboville для ветки от root.
+    root = '1'; дети = '1.1', '1.2'...; внуки = '1.1.1'...
+    Повторные браки: если у узла несколько FAM, дети маркируются буквой (a, b, ...).
+    Возвращает dict name -> code.
+    """
+    codes = {}
+    # определим порядок браков для узла по порядку супругов
+    def child_family_index(parent, child):
+        spouses = _split_val(graph.get(parent, {}).get("spouses"))
+        ch_parents = set(_split_val(graph.get(child, {}).get("parents")))
+        for idx, sp in enumerate(spouses):
+            if sp in ch_parents:
+                return idx
+        return 0
+
+    codes[root] = "1"
+    queue = [(root, "1")]
+    while queue:
+        node, code = queue.pop(0)
+        children = _split_val(graph.get(node, {}).get("children"))
+        if not children:
+            continue
+        # группируем по "семье" (по индексу супруга)
+        groups = {}
+        for ch in children:
+            if ch not in graph:
+                continue
+            idx = child_family_index(node, ch)
+            groups.setdefault(idx, []).append(ch)
+        multi = len(groups) > 1
+        for idx, chs in groups.items():
+            letter = chr(ord("a") + idx) if multi else ""
+            for n, ch in enumerate(chs, start=1):
+                ch_code = f"{code}{letter}.{n}"
+                if ch not in codes:
+                    codes[ch] = ch_code
+                    queue.append((ch, ch_code))
+    return codes
 
 
 def split_into_branches(graph, main_person=None, min_branch_size=1, max_branches=9999):
@@ -486,7 +563,7 @@ def branch_stats(graph, branch_name, branch_set):
     }
 
 
-def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"):
+def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM", root=None):
     places = set()
     years = []
     for name in branch_names:
@@ -501,6 +578,10 @@ def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"
     year_min = min(years) if years else "?"
     year_max = max(years) if years else "?"
 
+    codes = {}
+    if root and root in graph:
+        codes = assign_daboville(graph, root)
+
     lines = []
     lines.append("# ГЕНЕАЛОГИЧЕСКАЯ ВЕТКА: " + branch_title)
     lines.append(f"Источник: {source_name}")
@@ -513,7 +594,8 @@ def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"
         "Если информации нет — скажи «в данных нет этой информации». "
         "Не выдумывай факты, даты и родственников. "
         "При ответе указывай: имя, годы жизни, место, и как человек связан с другими "
-        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения."
+        "(родители / супруг / дети). Если имя встречается несколько раз — уточняй по году рождения. "
+        "Коды d'Aboville показывают место персоны в дереве: 1 — родоначальник, 1.2.1 — его внук и т.д."
     )
     lines.append("")
     lines.append("## ГЕОГРАФИЯ (места в этой ветке)")
@@ -525,7 +607,11 @@ def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"
 
     for name in sorted(branch_names):
         d = graph[name]
-        lines.append(f"### {name}")
+        code = codes.get(name)
+        header = f"### {name}"
+        if code:
+            header += f" [код {code}]"
+        lines.append(header)
         lines.append(f"- Рождение: {d.get('birth_date', 'неизвестно')}")
         lines.append(f"- Место рождения: {d.get('birth_place', 'неизвестно')}")
         lines.append(f"- Смерть: {d.get('death_date', 'неизвестно')}")
@@ -533,13 +619,21 @@ def build_branch_context(graph, branch_names, branch_title, source_name="GEDCOM"
         lines.append(f"- Родители: {d.get('parents', 'неизвестно')}")
         lines.append(f"- Супруг(а): {d.get('spouses', 'неизвестно')}")
         lines.append(f"- Дети: {d.get('children', 'неизвестно')}")
+        if d.get("occu"):
+            lines.append(f"- Профессия: {d['occu']}")
+        if d.get("educ"):
+            lines.append(f"- Образование: {d['educ']}")
+        if d.get("reli"):
+            lines.append(f"- Вероисповедание: {d['reli']}")
         lines.append("")
 
     lines.append("## СВЯЗИ (граф родства внутри ветки)")
     for name in sorted(branch_names):
         d = graph[name]
+        code = codes.get(name)
+        prefix = f"[{code}] " if code else ""
         lines.append(
-            f"- {name} -> родители: {d.get('parents','—')}; "
+            f"- {prefix}{name} -> родители: {d.get('parents','—')}; "
             f"супруги: {d.get('spouses','—')}; дети: {d.get('children','—')}"
         )
     lines.append("")
