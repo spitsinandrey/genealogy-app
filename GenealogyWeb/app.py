@@ -51,7 +51,8 @@ def parse_gedcom(uploaded_file):
             name = person.get_name()
             name_str = " ".join([str(i) for i in name if i]) if isinstance(name, tuple) else str(name)
             rec = {"names": [name_str], "birt_date": "", "birt_place": "",
-                   "deat_date": "", "deat_place": "", "sex": ""}
+                   "deat_date": "", "deat_place": "", "sex": "",
+                   "famc": [], "fams": []}
             for child in person.get_child_elements():
                 if child.get_tag() == "BIRT":
                     for sub in child.get_child_elements():
@@ -63,6 +64,10 @@ def parse_gedcom(uploaded_file):
                         if sub.get_tag() == "PLAC": rec["deat_place"] = sub.get_value()
                 if child.get_tag() == "SEX":
                     rec["sex"] = child.get_value()
+                if child.get_tag() == "FAMC":
+                    rec["famc"].append(child.get_value())
+                if child.get_tag() == "FAMS":
+                    rec["fams"].append(child.get_value())
             people[pid] = rec
 
         for fam in families:
@@ -230,6 +235,9 @@ def render_project_tab(tab_key, uploaded_file):
                 st.session_state[f"people_{tab_key}"] = people
                 st.session_state[f"graph_{tab_key}"] = graph
                 st.session_state[f"file_{tab_key}"] = uploaded_file.name
+                # сбрасываем старые ветки и главную персону при новом файле
+                st.session_state.pop(f"branches_{tab_key}", None)
+                st.session_state.pop(f"main_person_{tab_key}", None)
 
     if f"graph_{tab_key}" not in st.session_state:
         return
@@ -327,26 +335,31 @@ def render_project_tab(tab_key, uploaded_file):
                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                            key=f"dl_ai_docx_{tab_key}")
 
-    # 5. Экспорт по веткам — НОВОЕ
+    # 5. Экспорт по веткам — ТОЛЬКО от прямых предков главной персоны
     st.markdown("---")
-    st.markdown("### 🌿 Экспорт по веткам (файлы по фамилиям/линиям)")
-    st.caption("Приложение делит базу на ветки по фамилии и родственной связности. "
-               "Имена файлов = названия веток. Удобно загружать в нейросеть по одной ветке.")
+    st.markdown("### 🌿 Экспорт по веткам (по прямым предкам главной персоны)")
+    st.caption("Выберите главную персону — ветки строятся только от её прямых предков "
+               "(мама/папа → их родители → … до самого дальнего).")
+
+    main_person = st.selectbox(
+        "👤 Главная персона (корень дерева):",
+        list(graph.keys()),
+        key=f"main_person_sel_{tab_key}"
+    )
 
     if st.button("Разбить на ветки", key=f"btn_branches_{tab_key}"):
-        with st.spinner("Разбиваю на ветки..."):
-            branches = split_into_branches(graph, min_branch_size=5, max_branches=30)
+        with st.spinner("Строю ветки по прямым предкам..."):
+            branches = split_into_branches(graph, main_person=main_person)
             st.session_state[f"branches_{tab_key}"] = branches
+            st.session_state[f"main_person_{tab_key}"] = main_person
             st.success(f"Получено веток: {len(branches)}")
 
     branches = st.session_state.get(f"branches_{tab_key}")
     if branches:
-        # таблица веток
         st.markdown("**Список веток:**")
         for bname, comp in sorted(branches.items(), key=lambda x: -len(x[1])):
             st.write(f"- **{bname}** — {len(comp)} чел.")
 
-        # 5.1 Скачать ZIP со всеми ветками (.txt)
         if st.button("📦 Собрать ZIP (все ветки .txt)", key=f"btn_zip_{tab_key}"):
             zip_buf = BytesIO()
             with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -365,7 +378,6 @@ def render_project_tab(tab_key, uploaded_file):
                 key=f"dl_zip_{tab_key}"
             )
 
-        # 5.2 Скачать отдельную ветку
         st.markdown("**Скачать одну ветку:**")
         sel_branch = st.selectbox("Выберите ветку:", list(branches.keys()), key=f"sel_branch_{tab_key}")
         if st.button("Собрать файл ветки", key=f"btn_branch_one_{tab_key}"):
