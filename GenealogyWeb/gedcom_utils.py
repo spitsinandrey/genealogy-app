@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся от верхних предков; имя ветки — фамилия первого реального
-предка (заглушки «Неизвестно» корнем не становятся).
+Ветки строятся ТОЛЬКО от прямых предков выбранной главной персоны.
 """
 import re
 
@@ -266,13 +265,8 @@ def get_surname(name):
 
 
 def _is_stub_name(name):
-    """Заглушка вида 'Неизвестно (ID @I1539@)', 'неизвестно', 'неизвестный'."""
     low = name.lower().strip()
-    if low.startswith("неизвестн"):
-        return True
-    if low.startswith("без фамилии"):
-        return True
-    return False
+    return low.startswith("неизвестн") or low.startswith("без фамилии")
 
 
 def _split_val(val):
@@ -298,27 +292,65 @@ def _birth_year(graph, name):
     return int(m.group(0)) if m else None
 
 
-# ==================== ПОИСК РОДОНАЧАЛЬНИКОВ ====================
+# ==================== ПРЯМАЯ ЛИНИЯ ПРЕДКОВ ====================
 
-def find_top_ancestors(graph):
-    top = []
-    for name, d in graph.items():
-        if _has_parents(graph, name):
+def collect_direct_ancestors(graph, main_person):
+    """
+    Все прямые предки выбранной персоны: родители, их родители и т.д.
+    Возвращает список имён (без main_person).
+    """
+    if main_person not in graph:
+        return []
+    ancestors = []
+    visited = set()
+    queue = [main_person]
+    while queue:
+        node = queue.pop(0)
+        for p in _split_val(graph.get(node, {}).get("parents")):
+            if p in graph and p not in visited:
+                visited.add(p)
+                ancestors.append(p)
+                queue.append(p)
+    return ancestors
+
+
+def _ancestor_has_parents_in_ancestors(graph, name, ancestor_set):
+    return any(p in ancestor_set for p in _split_val(graph.get(name, {}).get("parents")))
+
+
+def find_lineage_roots(graph, main_person):
+    """
+    Корни-родоначальники для прямых линий main_person.
+    Для каждого прямого предка берём верхнего (без родителей в графе),
+    кроме заглушек; если фамилия заглушки неизвестна — берём фамилию потомка.
+    Если у предка супруг с родителями — главнее сторона супруга с родителями.
+    """
+    ancestors = collect_direct_ancestors(graph, main_person)
+    ancestor_set = set(ancestors)
+
+    roots = []
+    for a in ancestors:
+        # верхний в линии: у него нет родителей среди прямых предков
+        if _ancestor_has_parents_in_ancestors(graph, a, ancestor_set):
             continue
-        if not _has_children(graph, name):
+        if not _has_children(graph, a):
             continue
 
-        spouses = _split_val(d.get("spouses"))
-        if not spouses:
-            top.append((1, name))
+        # если заглушка — не корень (пойдём ниже по линии)
+        if _is_stub_name(a):
             continue
 
-        any_spouse_has_parents = any(_has_parents(graph, sp) for sp in spouses if sp in graph)
-        if not any_spouse_has_parents:
-            top.append((2, name))
+        # если фамилия не определена и нет девичьей — не корень
+        main, dev = _extract_surnames_from_name(a)
+        if not normalize_surname(dev or main):
+            continue
 
-    return top
+        roots.append(a)
 
+    return roots
+
+
+# ==================== ВЕТКИ ====================
 
 def collect_descendants(graph, root):
     branch = set()
@@ -341,18 +373,12 @@ def collect_descendants(graph, root):
     return branch
 
 
-def _resolve_branch_surname(graph, root, branch):
-    """
-    Имя ветки: фамилия корня, если она реальная.
-    Если корень — заглушка «Неизвестно», ищем первую реальную фамилию
-    среди потомков (по BFS), иначе среди супругов/родителей корня.
-    """
+def _resolve_branch_surname(graph, root):
     main, dev = _extract_surnames_from_name(root)
     sn = normalize_surname(dev or main)
     if sn and not _is_stub_name(root):
         return sn
-
-    # BFS вниз по потомкам, ищем первую реальную фамилию
+    # ищем первую реальную фамилию среди детей/потомков
     queue = [root]
     visited = set()
     while queue:
@@ -360,7 +386,6 @@ def _resolve_branch_surname(graph, root, branch):
         if node in visited:
             continue
         visited.add(node)
-
         for ch in _split_val(graph.get(node, {}).get("children")):
             if ch in graph:
                 cmain, cdev = _extract_surnames_from_name(ch)
@@ -368,20 +393,18 @@ def _resolve_branch_surname(graph, root, branch):
                 if csn and not _is_stub_name(ch):
                     return csn
                 queue.append(ch)
-
-    # fallback: супруг корня
-    for sp in _split_val(graph.get(root, {}).get("spouses")):
-        if sp in graph:
-            smain, sdev = _extract_surnames_from_name(sp)
-            ssn = normalize_surname(sdev or smain)
-            if ssn and not _is_stub_name(sp):
-                return ssn
-
     return "Без фамилии"
 
 
-def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=9999):
-    # 1. Частоты фамилий (по нормализованной фамилии, с учётом девичьей в скобках)
+def split_into_branches(graph, main_person=None, min_branch_size=5, max_branches=9999):
+    """
+    Ветки строятся ТОЛЬКО от прямых предков main_person.
+    main_person: имя из graph (выбранная главная персона).
+    """
+    if main_person is None:
+        # fallback: все верхние предки (старое поведение)
+        main_person = next(iter(graph.keys()))
+
     surname_counts = {}
     for name in graph:
         main, dev = _extract_surnames_from_name(name)
@@ -390,27 +413,16 @@ def split_into_branches(graph, root_hints=None, min_branch_size=5, max_branches=
             if sn:
                 surname_counts[sn] = surname_counts.get(sn, 0) + 1
 
-    # 2. Верхние предки
-    top = find_top_ancestors(graph)
+    roots = find_lineage_roots(graph, main_person)
 
     branches = {}
-
-    for pr, root in top:
-        # если корень — заглушка, пропускаем (его потомки будут обработаны от реальных предков)
-        if _is_stub_name(root):
-            continue
-
+    for root in roots:
         branch = collect_descendants(graph, root)
-        sn = _resolve_branch_surname(graph, root, branch)
-
+        sn = _resolve_branch_surname(graph, root)
         if not sn or sn == "Без фамилии":
             continue
-
-        # порог: фамилия должна встречаться >= 5 раз в базе
         if surname_counts.get(sn, 0) < min_branch_size:
             continue
-
-        # если такая ветка уже есть — объединяем (дубликаты людей допускаются)
         if sn in branches:
             branches[sn] |= branch
         else:
