@@ -247,7 +247,6 @@ def validate_graph(graph, people=None, families=None):
             if cy and (cy < py or cy - py < 12):
                 warnings.append(f"⚠️ {name} ({py}) и ребёнок {child} ({cy}): разница {cy - py} лет")
 
-    # Проверка односторонних связей FAMC/CHIL, если переданы people/families
     if people and families:
         def name_of(pid):
             rec = people.get(pid)
@@ -255,7 +254,6 @@ def validate_graph(graph, people=None, families=None):
                 return "неизвестный"
             return split_name(rec["names"][0])
 
-        # FAMC у ребёнка, но CHIL в семье отсутствует
         for pid, rec in people.items():
             for fid in rec.get("famc", []):
                 fam = families.get(fid)
@@ -264,7 +262,6 @@ def validate_graph(graph, people=None, families=None):
                         f"⚠️ FAMC/CHIL: у {name_of(pid)} указана семья {fid}, "
                         f"но в семье нет CHIL для него"
                     )
-        # CHIL в семье, но FAMC у ребёнка отсутствует
         for fid, fam in families.items():
             for cid in fam["chil"]:
                 rec = people.get(cid)
@@ -455,6 +452,11 @@ def find_lineage_roots(graph, main_person):
 # ==================== ВЕТКИ ====================
 
 def collect_descendants(graph, root):
+    """
+    Ветка = root + кровные потомки (только если у ребёнка указаны родители
+    и они пересекаются с текущим узлом или его супругами)
+    + супруги этих потомков (без их родителей и чужих детей).
+    """
     branch = set()
     visited = set()
     queue = [root]
@@ -476,20 +478,19 @@ def collect_descendants(graph, root):
             if ch not in graph or ch in visited:
                 continue
             ch_parents = set(_split_val(graph[ch].get("parents")))
-            if not ch_parents or (ch_parents & allowed_parents):
+            # ужесточено: пустые parents не пропускаем
+            if ch_parents and (ch_parents & allowed_parents):
                 queue.append(ch)
     return branch
 
 
 def assign_daboville(graph, root):
     """
-    Присваивает коды d'Aboville для ветки от root.
-    root = '1'; дети = '1.1', '1.2'...; внуки = '1.1.1'...
+    Коды d'Aboville: root = '1'; дети = '1.1', '1.2'...; внуки = '1.1.1'...
     Повторные браки: если у узла несколько FAM, дети маркируются буквой (a, b, ...).
-    Возвращает dict name -> code.
     """
     codes = {}
-    # определим порядок браков для узла по порядку супругов
+
     def child_family_index(parent, child):
         spouses = _split_val(graph.get(parent, {}).get("spouses"))
         ch_parents = set(_split_val(graph.get(child, {}).get("parents")))
@@ -505,7 +506,6 @@ def assign_daboville(graph, root):
         children = _split_val(graph.get(node, {}).get("children"))
         if not children:
             continue
-        # группируем по "семье" (по индексу супруга)
         groups = {}
         for ch in children:
             if ch not in graph:
