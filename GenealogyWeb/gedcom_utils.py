@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-gedcom_utils.py — общий парсер GEDCOM для app.py и extract_data.py.
-Ветки строятся по ВСЕМ прямым предкам главной персоны:
-для каждого предка поднимаемся до верхнего по линии, определяем фамилию
-(если у верхнего фамилия «неизвестно» — берём у потомка ниже), затем
-строим ветку вниз (дети + супруги на каждом уровне).
+gedcom_utils.py — парсер GEDCOM и разбиение на ветки по прямым предкам.
+Название ветки — только реальная фамилия (не имя и не заглушка).
 """
 import re
 
@@ -19,6 +16,27 @@ MONTHS_NOM = {
     "SEP": "сентябрь", "OCT": "октябрь", "NOV": "ноябрь", "DEC": "декабрь",
 }
 PREFIXES = {"ABT": "около", "BEF": "до", "AFT": "после", "EST": "примерно", "CAL": "примерно"}
+
+# Словарь частых имён, которые не должны становиться фамилией ветки
+COMMON_NAMES = {
+    "федор", "фёдор", "ефим", "трофим", "николай", "никита", "никит", "абрам",
+    "арсентий", "арсений", "иван", "петр", "пётр", "алексей", "александр",
+    "андрей", "борис", "василий", "виктор", "владимир", "григорий", "дмитрий",
+    "евгений", "захар", "игнатий", "илья", "иосиф", "карп", "кирилл", "константин",
+    "лаврентий", "максим", "марк", "михаил", "никифор", "павел", "роман",
+    "семен", "семён", "сергей", "степан", "тимофей", "фома", "яков",
+    "анна", "анастасия", "валентина", "вера", "галина", "дарья", "екатерина",
+    "елена", "елизавета", "зоя", "ирина", "клавдия", "ксения", "лидия",
+    "любовь", "людмила", "маргарита", "мария", "матрена", "матрёна", "надежда",
+    "наталья", "нина", "ольга", "пелагея", "прасковья", "раиса", "светлана",
+    "софия", "софья", "татьяна", "ульяна", "фаина", "христина", "юлия",
+    "неизвестно", "неизвестный", "неизвестная", "без", "фамилии",
+}
+
+FAMILY_SUFFIXES = (
+    "ов", "ев", "ёв", "ин", "ын", "ский", "цкий", "ая", "ой", "ко", "ук", "юк",
+    "ич", "ян", "дзе", "швили", "чук", "енко", "инко", "ко", "ых", "их",
+)
 
 
 def read_text(path):
@@ -260,8 +278,9 @@ def surname_stem(s):
 
 
 def _extract_surnames_from_name(name):
-    m = re.search(r"\(([^()]+)\)", name)
+    """Возвращает (основная, девичья) как строки (не нормализованные)."""
     devichya = None
+    m = re.search(r"\(([^()]+)\)", name)
     if m:
         inner = m.group(1).strip()
         if not inner.startswith("ID ") and not inner.startswith("@"):
@@ -272,6 +291,23 @@ def _extract_surnames_from_name(name):
     parts = [p for p in parts if not p.startswith("@") and p not in ("(ID", "ID")]
     main = parts[-1].strip("(),.") if parts else ""
     return main, devichya
+
+
+def _looks_like_surname(token):
+    """Эвристика: похоже ли слово на фамилию, а не на имя/заглушку."""
+    if not token:
+        return False
+    low = token.lower().strip("(),.")
+    if low in COMMON_NAMES:
+        return False
+    if low.startswith("неизвестн") or low.startswith("без"):
+        return False
+    if len(low) < 3:
+        return False
+    for suf in FAMILY_SUFFIXES:
+        if low.endswith(suf) and len(low) > len(suf) + 1:
+            return True
+    return False
 
 
 def get_surname(name):
@@ -306,10 +342,6 @@ def _birth_year(graph, name):
 # ==================== ПРЯМАЯ ЛИНИЯ ПРЕДКОВ ====================
 
 def collect_direct_ancestors(graph, main_person):
-    """
-    Все прямые предки выбранной персоны + словарь: предок -> ребёнок,
-    через которого мы к нему пришли (потомок ниже по линии).
-    """
     if main_person not in graph:
         return [], {}
     ancestors = []
@@ -327,15 +359,17 @@ def collect_direct_ancestors(graph, main_person):
     return ancestors, source_child
 
 
-def _surname_or_inherit(graph, name, source_child):
+def _surname_candidate(graph, name, source_child):
     """
-    Фамилия предка. Если у него фамилия неизвестна — берём фамилию
-    у потомка ниже по линии (source_child), поднимаясь дальше при заглушках.
+    Возвращает реальную фамилию для предка:
+    - если у него есть фамилия (девичья или основная) и она похожа на фамилию — берём;
+    - иначе идём вниз по линии (source_child), пока не найдём фамилию;
+    - если вниз не нашли — пробуем детей этого предка.
     """
     main, dev = _extract_surnames_from_name(name)
-    sn = normalize_surname(dev or main)
-    if sn and not _is_stub_name(name):
-        return sn
+    for s in (dev, main):
+        if s and _looks_like_surname(s):
+            return normalize_surname(s)
 
     cur = name
     seen = set()
@@ -343,15 +377,21 @@ def _surname_or_inherit(graph, name, source_child):
         seen.add(cur)
         nxt = source_child[cur]
         nmain, ndev = _extract_surnames_from_name(nxt)
-        nsn = normalize_surname(ndev or nmain)
-        if nsn and not _is_stub_name(nxt):
-            return nsn
+        for s in (ndev, nmain):
+            if s and _looks_like_surname(s):
+                return normalize_surname(s)
         cur = nxt
+
+    for ch in _split_val(graph.get(name, {}).get("children")):
+        if ch in graph:
+            cmain, cdev = _extract_surnames_from_name(ch)
+            for s in (cdev, cmain):
+                if s and _looks_like_surname(s):
+                    return normalize_surname(s)
     return ""
 
 
 def _top_of_line(graph, start):
-    """Поднимается от start до самого верхнего предка по parents."""
     cur = start
     visited = set()
     while True:
@@ -366,23 +406,15 @@ def _top_of_line(graph, start):
 
 
 def find_lineage_roots(graph, main_person):
-    """
-    Для каждого прямого предка main_person поднимаемся до верхнего по линии.
-    Возвращает список пар (верхний_предок, фамилия_ветки).
-    Линии не теряем: если у верхнего фамилия неизвестна — берём фамилию потомка ниже.
-    """
     ancestors, source_child = collect_direct_ancestors(graph, main_person)
-
     roots = {}
     for a in ancestors:
         top = _top_of_line(graph, a)
-        sn = _surname_or_inherit(graph, top, source_child)
+        sn = _surname_candidate(graph, top, source_child)
         if not sn:
-            # попробуем фамилию самого a (вдруг верх — заглушка, а a с фамилией)
-            sn = _surname_or_inherit(graph, a, source_child)
+            sn = _surname_candidate(graph, a, source_child)
         if sn:
             roots.setdefault(top, sn)
-
     return list(roots.items())
 
 
@@ -410,10 +442,6 @@ def collect_descendants(graph, root):
 
 
 def split_into_branches(graph, main_person=None, min_branch_size=1, max_branches=9999):
-    """
-    Ветки — от прямых предков main_person.
-    Все прямые фамилии включаются; варианты фамилий объединяются по основе.
-    """
     if main_person is None:
         main_person = next(iter(graph.keys()))
 
