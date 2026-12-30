@@ -227,9 +227,6 @@ def build_graph(people, families):
 
 
 def validate_graph(graph, people=None, families=None):
-    """
-    Аномалии дат + односторонние связи FAMC/CHIL (если переданы people/families).
-    """
     warnings = []
 
     def year(s):
@@ -453,7 +450,7 @@ def find_lineage_roots(graph, main_person):
 
 def collect_descendants(graph, root):
     """
-    Ветка = root + кровные потомки (только если у ребёнка указаны родители
+    Ветка = root + кровные потомки (у ребёнка должны быть указаны родители,
     и они пересекаются с текущим узлом или его супругами)
     + супруги этих потомков (без их родителей и чужих детей).
     """
@@ -478,7 +475,6 @@ def collect_descendants(graph, root):
             if ch not in graph or ch in visited:
                 continue
             ch_parents = set(_split_val(graph[ch].get("parents")))
-            # ужесточено: пустые parents не пропускаем
             if ch_parents and (ch_parents & allowed_parents):
                 queue.append(ch)
     return branch
